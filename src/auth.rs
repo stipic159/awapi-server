@@ -104,14 +104,39 @@ impl FromRequestParts<Arc<AppState>> for SessionAuth {
             ));
         }
 
-        // Best-effort last_used_at update without blocking request latency.
-        let tokens = state.tokens.clone();
-        let token_id = record.id.clone();
-        tokio::spawn(async move {
-            let _ = tokens.touch_token_last_used(&token_id).await;
-        });
+        // Throttled best-effort last_used_at update (at most once per 60s per token).
+        if should_touch_token(&record.id) {
+            let tokens = state.tokens.clone();
+            let token_id = record.id.clone();
+            tokio::spawn(async move {
+                let _ = tokens.touch_token_last_used(&token_id).await;
+            });
+        }
 
         Ok(Self { token: record })
+    }
+}
+
+fn should_touch_token(token_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static LAST_TOUCH: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST_TOUCH.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if guard.len() > 2048 {
+        guard.retain(|_, t| now.duration_since(*t) < Duration::from_secs(300));
+    }
+    match guard.get(token_id) {
+        Some(prev) if now.duration_since(*prev) < Duration::from_secs(60) => false,
+        _ => {
+            guard.insert(token_id.to_string(), now);
+            true
+        }
     }
 }
 

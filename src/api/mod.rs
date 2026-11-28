@@ -10,10 +10,14 @@ pub mod user;
 pub mod ws;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::openapi::security::{Http, HttpAuthScheme, SecurityScheme};
 use utoipa::{Modify, OpenApi};
@@ -43,6 +47,7 @@ impl Modify for SecurityAddon {
 #[openapi(
     paths(
         health,
+        readyz,
         admin::create_session,
         admin::list_sessions,
         admin::update_session,
@@ -141,11 +146,102 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    responses(
+        (status = 200, description = "Server and storage are ready", body = HealthResponse),
+        (status = 503, description = "Storage unavailable", body = HealthResponse)
+    )
+)]
+async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<HealthResponse>) {
+    match state.sessions.list_sessions().await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                status: "ready",
+                version: env!("CARGO_PKG_VERSION"),
+            }),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                status: "not_ready",
+                version: env!("CARGO_PKG_VERSION"),
+            }),
+        ),
+    }
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> (StatusCode, [(&'static str, &'static str); 1], String) {
+    let sess = state.manager.stats().await;
+    let wh = state.webhook.stats();
+    let ws = state.ws_connections.load(Ordering::Relaxed);
+    let body = format!(
+        "# HELP awapi_sessions_total Number of WhatsApp sessions by state\n\
+         # TYPE awapi_sessions_total gauge\n\
+         awapi_sessions_total{{state=\"connected\"}} {}\n\
+         awapi_sessions_total{{state=\"connecting\"}} {}\n\
+         awapi_sessions_total{{state=\"qr_pending\"}} {}\n\
+         awapi_sessions_total{{state=\"pair_code_pending\"}} {}\n\
+         awapi_sessions_total{{state=\"disconnected\"}} {}\n\
+         awapi_sessions_total{{state=\"logged_out\"}} {}\n\
+         # HELP awapi_webhook_events_total Webhook delivery outcomes\n\
+         # TYPE awapi_webhook_events_total counter\n\
+         awapi_webhook_events_total{{status=\"delivered\"}} {}\n\
+         awapi_webhook_events_total{{status=\"retried\"}} {}\n\
+         awapi_webhook_events_total{{status=\"failed_permanent\"}} {}\n\
+         awapi_webhook_events_total{{status=\"dropped\"}} {}\n\
+         # HELP awapi_ws_connections_active Active WebSocket client connections\n\
+         # TYPE awapi_ws_connections_active gauge\n\
+         awapi_ws_connections_active {}\n",
+        sess.connected,
+        sess.connecting,
+        sess.qr_pending,
+        sess.pair_code_pending,
+        sess.disconnected,
+        sess.logged_out,
+        wh.delivered_total,
+        wh.retried_total,
+        wh.failed_permanent_total,
+        wh.dropped_total,
+        ws,
+    );
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+}
+
+fn build_cors_layer(origins: &[String]) -> CorsLayer {
+    if origins.is_empty() || origins.iter().any(|o| o == "*") {
+        return CorsLayer::permissive();
+    }
+    let parsed: Vec<HeaderValue> = origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    if parsed.is_empty() {
+        CorsLayer::permissive()
+    } else {
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(parsed))
+            .allow_methods(Any)
+            .allow_headers(Any)
+    }
+}
+
 /// Builds the Axum router with Swagger UI (`/docs`), admin routes, session routes,
 /// `/chat/*`, `/media/*`, `/group/*`, and `/ws`.
 pub fn router(state: Arc<AppState>) -> Router {
+    let cors = build_cors_layer(&state.config.cors_origins);
+    let body_limit = state.config.max_media_bytes.saturating_add(2 * 1024 * 1024);
+
     Router::new()
         .route("/health", get(health))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .route("/admin/sessions", post(admin::create_session).get(admin::list_sessions))
         .route(
             "/admin/sessions/{id}",
@@ -258,7 +354,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/call/reject", post(call::reject_call))
         .route("/ws", get(ws::ws_handler))
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        .layer(CorsLayer::permissive())
+        .layer(RequestBodyLimitLayer::new(body_limit))
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -282,24 +379,40 @@ mod tests {
         let config = AppConfig {
             addr: "127.0.0.1:0".parse().unwrap(),
             admin_token: "test-admin-secret".into(),
+            media_hmac_secret: "test-media-hmac-secret".into(),
             data_dir: dir.path().to_path_buf(),
             log_level: "error".into(),
             max_media_bytes: 1024 * 1024,
             ws_buffer: 64,
             default_proxy: None,
+            cors_origins: Vec::new(),
+            allow_private_urls: false,
         };
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         let store = Arc::new(SqliteControlStore::open(&config.control_db_path()).await.unwrap());
-        let webhook = Arc::new(WebhookDispatcher::start(http.clone(), Some(store.clone())));
-        let manager = Arc::new(SessionManager::new(config.clone(), store.clone(), webhook));
+        let webhook = Arc::new(WebhookDispatcher::start(
+            http.clone(),
+            Some(store.clone()),
+            config.allow_private_urls,
+        ));
+        let manager = Arc::new(SessionManager::new(
+            config.clone(),
+            store.clone(),
+            webhook.clone(),
+        ));
         let state = Arc::new(AppState {
             config,
             sessions: store.clone(),
             tokens: store.clone(),
             proxies: store,
             manager,
+            webhook,
             http,
             rate_limiter: Arc::new(RateLimiter::new()),
+            ws_connections: std::sync::atomic::AtomicUsize::new(0),
         });
         (router(state), dir)
     }
@@ -451,5 +564,58 @@ mod tests {
         let s3_json: serde_json::Value = serde_json::from_slice(&s3_bytes).unwrap();
         assert_eq!(s3_json["configured"], true);
         assert_eq!(s3_json["secret_key_set"], true);
+
+        // 6. SSRF protection blocks private webhook & S3 endpoints
+        let ssrf_wh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/session/webhook")
+                    .header("Authorization", format!("Bearer {owner_token}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"webhook_url":"http://169.254.169.254/latest/meta-data"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ssrf_wh.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Delete session cleans up on-disk session directory
+        let sess_dir = _dir.path().join("sessions").join(&session_id);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::write(sess_dir.join("wa.db"), b"dummy").unwrap();
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/sessions/{session_id}"))
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+        assert!(!sess_dir.exists());
+
+        // 8. Readiness and Prometheus metrics endpoints
+        let ready_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready_resp.status(), StatusCode::OK);
+
+        let metrics_resp = app
+            .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_body = to_bytes(metrics_resp.into_body(), 1024 * 1024).await.unwrap();
+        let metrics_text = String::from_utf8(metrics_body.to_vec()).unwrap();
+        assert!(metrics_text.contains("awapi_sessions_total"));
+        assert!(metrics_text.contains("awapi_webhook_events_total"));
     }
 }

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -30,8 +31,17 @@ pub async fn ws_handler(
     let mut rx = state.manager.subscribe(&auth.token.session_id).await?;
     let token = auth.token.clone();
     let can_read_messages = token.has_scope(&Scope::MessagesRead);
+    let state_for_ws = state.clone();
 
     Ok(ws.on_upgrade(move |mut socket: WebSocket| async move {
+        struct WsGuard(Arc<AppState>);
+        impl Drop for WsGuard {
+            fn drop(&mut self) {
+                self.0.ws_connections.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        state_for_ws.ws_connections.fetch_add(1, Ordering::Relaxed);
+        let _ws_guard = WsGuard(state_for_ws);
         debug!(session_id = %token.session_id, "ws client connected");
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.tick().await;

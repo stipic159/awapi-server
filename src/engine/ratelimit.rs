@@ -43,6 +43,10 @@ impl RateLimiter {
         let now = Instant::now();
 
         let mut guard = self.buckets.lock().await;
+        if guard.len() > 1024 {
+            let stale_cutoff = std::time::Duration::from_secs(300);
+            guard.retain(|_, b| now.duration_since(b.last_refill) < stale_cutoff);
+        }
         let bucket = guard.entry(token_id.to_string()).or_insert_with(|| Bucket {
             tokens: capacity,
             last_refill: now,

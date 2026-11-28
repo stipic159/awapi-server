@@ -886,11 +886,6 @@ pub struct S3TestResponse {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct UpdateProxyPoolRequest {
-    pub url: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

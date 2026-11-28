@@ -1,16 +1,21 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use sha2::{Digest, Sha256};
+
 /// Runtime configuration loaded from environment variables (and `.env` if present).
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub addr: SocketAddr,
     pub admin_token: String,
+    pub media_hmac_secret: String,
     pub data_dir: PathBuf,
     pub log_level: String,
     pub max_media_bytes: usize,
     pub ws_buffer: usize,
     pub default_proxy: Option<String>,
+    pub cors_origins: Vec<String>,
+    pub allow_private_urls: bool,
 }
 
 impl AppConfig {
@@ -27,6 +32,17 @@ impl AppConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("AWAPI_ADMIN_TOKEN must be set and non-empty"))?;
+
+        let media_hmac_secret = std::env::var("AWAPI_MEDIA_HMAC_SECRET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                let mut hasher = Sha256::new();
+                hasher.update(b"awapi-media-hmac:");
+                hasher.update(admin_token.as_bytes());
+                hex::encode(hasher.finalize())
+            });
 
         let data_dir = std::env::var("AWAPI_DATA_DIR")
             .map(PathBuf::from)
@@ -51,14 +67,32 @@ impl AppConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
+        let cors_origins = std::env::var("AWAPI_CORS_ORIGINS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let allow_private_urls = std::env::var("AWAPI_ALLOW_PRIVATE_URLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
         Ok(Self {
             addr,
             admin_token,
+            media_hmac_secret,
             data_dir,
             log_level,
             max_media_bytes,
             ws_buffer,
             default_proxy,
+            cors_origins,
+            allow_private_urls,
         })
     }
 

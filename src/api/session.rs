@@ -10,6 +10,7 @@ use crate::api::dto::{
 };
 use crate::auth::SessionAuth;
 use crate::engine::SessionRuntimeStatus;
+use crate::engine::net::validate_outbound_url;
 use crate::engine::proxy::ProxyStreamDialer;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -190,6 +191,11 @@ pub async fn update_webhook(
     Json(req): Json<UpdateWebhookRequest>,
 ) -> Result<Json<WebhookConfigResponse>, ApiError> {
     auth.require_scope(Scope::SessionManage)?;
+    if let Some(ref url) = req.webhook_url
+        && !url.trim().is_empty()
+    {
+        validate_outbound_url(url, state.config.allow_private_urls)?;
+    }
     let updated = state
         .sessions
         .update_session(
@@ -274,6 +280,7 @@ pub async fn update_s3_config(
     Json(req): Json<UpdateS3ConfigRequest>,
 ) -> Result<Json<S3ConfigResponse>, ApiError> {
     auth.require_scope(Scope::SessionManage)?;
+    validate_outbound_url(&req.endpoint, state.config.allow_private_urls)?;
     let cfg = S3Config {
         endpoint: req.endpoint,
         bucket: req.bucket,

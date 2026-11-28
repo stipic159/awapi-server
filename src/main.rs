@@ -8,6 +8,7 @@ mod store;
 mod webhook;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -32,18 +33,20 @@ async fn main() -> anyhow::Result<()> {
 
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let control_store = Arc::new(SqliteControlStore::open(&config.control_db_path()).await?);
     let webhook = Arc::new(WebhookDispatcher::start(
         http.clone(),
         Some(control_store.clone()),
+        config.allow_private_urls,
     ));
     let rate_limiter = Arc::new(RateLimiter::new());
 
     let manager = Arc::new(SessionManager::new(
         config.clone(),
         control_store.clone(),
-        webhook,
+        webhook.clone(),
     ));
     manager.restore_sessions().await?;
 
@@ -52,9 +55,11 @@ async fn main() -> anyhow::Result<()> {
         sessions: control_store.clone(),
         tokens: control_store.clone(),
         proxies: control_store,
-        manager,
+        manager: manager.clone(),
+        webhook,
         http,
         rate_limiter,
+        ws_connections: AtomicUsize::new(0),
     });
 
     let app = api::router(state);
@@ -65,10 +70,35 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    info!("shutting down active WhatsApp sessions...");
+    manager.shutdown_all().await;
+    info!("awapi-server stopped cleanly");
+
     Ok(())
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
     info!("shutdown signal received");
 }

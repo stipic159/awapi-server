@@ -1,6 +1,7 @@
 pub mod events;
 pub mod jid;
 pub mod media;
+pub mod net;
 pub mod proxy;
 pub mod ratelimit;
 pub mod s3;
@@ -44,6 +45,18 @@ pub enum SessionState {
     PairCodePending,
     Connected,
     LoggedOut,
+}
+
+/// Aggregated session counts by lifecycle state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionStatsSnapshot {
+    pub total: usize,
+    pub connected: usize,
+    pub connecting: usize,
+    pub qr_pending: usize,
+    pub pair_code_pending: usize,
+    pub disconnected: usize,
+    pub logged_out: usize,
 }
 
 /// Live runtime snapshot of a session.
@@ -127,18 +140,37 @@ impl SessionManager {
         }
     }
 
-    /// Loads persisted sessions from storage and auto-connects those marked `auto_connect`.
+    /// Loads persisted sessions from storage and schedules non-blocking `auto_connect` tasks.
     pub async fn restore_sessions(self: &Arc<Self>) -> anyhow::Result<()> {
         let records = self.store.list_sessions().await?;
+        let mut to_connect = Vec::new();
         for record in records {
             let id = record.id.clone();
             let auto_connect = record.settings.auto_connect;
             self.register_slot(record).await;
-            if auto_connect
-                && let Err(err) = self.connect(&id).await
-            {
-                warn!(session_id = %id, error = %err, "auto_connect failed on startup");
+            if auto_connect {
+                to_connect.push(id);
             }
+        }
+
+        if !to_connect.is_empty() {
+            let manager = Arc::clone(self);
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            tokio::spawn(async move {
+                for id in to_connect {
+                    let mgr = Arc::clone(&manager);
+                    let permit = match sem.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = mgr.connect(&id).await {
+                            warn!(session_id = %id, error = %err, "auto_connect failed on startup");
+                        }
+                    });
+                }
+            });
         }
         Ok(())
     }
@@ -163,11 +195,56 @@ impl SessionManager {
     /// Removes and stops a session slot (used when deleting a session).
     pub async fn remove_slot(&self, session_id: &str) {
         if let Some(slot) = self.slots.write().await.remove(session_id) {
-            let mut guard = slot.write().await;
-            if let Some(rt) = guard.runtime.take() {
-                rt.handle.abort();
+            let runtime = slot.write().await.runtime.take();
+            if let Some(rt) = runtime {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    rt.handle.shutdown(),
+                )
+                .await;
             }
         }
+    }
+
+    /// Gracefully shuts down all active session runtimes (used on server shutdown).
+    pub async fn shutdown_all(&self) {
+        let slots: Vec<Arc<RwLock<SessionSlot>>> =
+            self.slots.read().await.values().cloned().collect();
+        let mut runtimes = Vec::new();
+        for slot in slots {
+            let mut guard = slot.write().await;
+            guard.state = SessionState::Disconnected;
+            if let Some(rt) = guard.runtime.take() {
+                runtimes.push(rt);
+            }
+        }
+        let futs = runtimes.into_iter().map(|rt| async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                rt.handle.shutdown(),
+            )
+            .await;
+        });
+        futures::future::join_all(futs).await;
+    }
+
+    /// Returns a snapshot of session counts by state for metrics/readiness.
+    pub async fn stats(&self) -> SessionStatsSnapshot {
+        let slots: Vec<Arc<RwLock<SessionSlot>>> =
+            self.slots.read().await.values().cloned().collect();
+        let mut snap = SessionStatsSnapshot::default();
+        snap.total = slots.len();
+        for slot in slots {
+            match slot.read().await.state {
+                SessionState::Connected => snap.connected += 1,
+                SessionState::Connecting => snap.connecting += 1,
+                SessionState::QrPending => snap.qr_pending += 1,
+                SessionState::PairCodePending => snap.pair_code_pending += 1,
+                SessionState::Disconnected => snap.disconnected += 1,
+                SessionState::LoggedOut => snap.logged_out += 1,
+            }
+        }
+        snap
     }
 
     /// Returns the active `whatsapp-rust` `Client` for a connected session.
@@ -260,7 +337,7 @@ impl SessionManager {
         let slot_for_events = slot.clone();
         let store_for_events = self.store.clone();
         let webhook_for_events = self.webhook.clone();
-        let hmac_secret = self.config.admin_token.clone();
+        let hmac_secret = self.config.media_hmac_secret.clone();
         let sid = session_id.to_string();
 
         let mut builder = Bot::builder()

@@ -63,8 +63,13 @@ pub async fn send_media(
         let bytes = if let Some(ref b64) = payload.base64 {
             decode_base64_media(b64, state.config.max_media_bytes)?
         } else if let Some(ref url) = payload.url {
-            let (data, detected_ct) =
-                fetch_url_media(&state.http, url, state.config.max_media_bytes).await?;
+            let (data, detected_ct) = fetch_url_media(
+                &state.http,
+                url,
+                state.config.max_media_bytes,
+                state.config.allow_private_urls,
+            )
+            .await?;
             let mut meta = payload.meta;
             if meta.mimetype.is_none() {
                 meta.mimetype = detected_ct;
@@ -205,7 +210,7 @@ pub async fn download_media(
     let (bytes, payload) = download_from_handle(
         &client,
         &req.media_handle,
-        &state.config.admin_token,
+        &state.config.media_hmac_secret,
         state.config.max_media_bytes,
     )
     .await?;

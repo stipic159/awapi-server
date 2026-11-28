@@ -64,21 +64,24 @@ impl ProxyStreamDialer {
 
     async fn dial_socks5(&self, target_host: &str, target_port: u16) -> Result<BoxedStream, TokioTransportError> {
         let proxy_addr = format!("{}:{}", self.proxy_host, self.proxy_port);
-        let stream = match (&self.username, &self.password) {
-            (Some(user), Some(pass)) => {
-                Socks5Stream::connect_with_password(
-                    proxy_addr.as_str(),
-                    (target_host, target_port),
-                    user,
-                    pass,
-                )
-                .await
-                .map_err(|e| proxy_err(format!("socks5 connect failed: {e}")))?
+        let connect_fut = async {
+            match (&self.username, &self.password) {
+                (Some(user), Some(pass)) => {
+                    Socks5Stream::connect_with_password(
+                        proxy_addr.as_str(),
+                        (target_host, target_port),
+                        user,
+                        pass,
+                    )
+                    .await
+                }
+                _ => Socks5Stream::connect(proxy_addr.as_str(), (target_host, target_port)).await,
             }
-            _ => Socks5Stream::connect(proxy_addr.as_str(), (target_host, target_port))
-                .await
-                .map_err(|e| proxy_err(format!("socks5 connect failed: {e}")))?,
         };
+        let stream = tokio::time::timeout(Duration::from_secs(10), connect_fut)
+            .await
+            .map_err(|_| proxy_err("socks5 connect timed out"))?
+            .map_err(|e| proxy_err(format!("socks5 connect failed: {e}")))?;
         Ok(Box::new(stream.into_inner()))
     }
 
@@ -88,9 +91,13 @@ impl ProxyStreamDialer {
         target_port: u16,
     ) -> Result<BoxedStream, TokioTransportError> {
         let proxy_addr = format!("{}:{}", self.proxy_host, self.proxy_port);
-        let mut stream = TcpStream::connect(&proxy_addr)
-            .await
-            .map_err(|e| proxy_err(format!("http proxy tcp connect failed: {e}")))?;
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            TcpStream::connect(&proxy_addr),
+        )
+        .await
+        .map_err(|_| proxy_err("http proxy tcp connect timed out"))?
+        .map_err(|e| proxy_err(format!("http proxy tcp connect failed: {e}")))?;
 
         let mut req = format!(
             "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
@@ -102,41 +109,46 @@ impl ProxyStreamDialer {
         }
         req.push_str("\r\n");
 
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| proxy_err(format!("http proxy write failed: {e}")))?;
-
-        let mut buf = Vec::with_capacity(512);
-        let mut byte = [0u8; 1];
-        loop {
-            let n = stream
-                .read(&mut byte)
+        tokio::time::timeout(Duration::from_secs(10), async {
+            stream
+                .write_all(req.as_bytes())
                 .await
-                .map_err(|e| proxy_err(format!("http proxy read failed: {e}")))?;
-            if n == 0 {
-                return Err(proxy_err(
-                    "http proxy closed connection before CONNECT response",
-                ));
-            }
-            buf.push(byte[0]);
-            if buf.ends_with(b"\r\n\r\n") {
-                break;
-            }
-            if buf.len() > 8192 {
-                return Err(proxy_err(
-                    "http proxy CONNECT response header too large",
-                ));
-            }
-        }
+                .map_err(|e| proxy_err(format!("http proxy write failed: {e}")))?;
 
-        let header = String::from_utf8_lossy(&buf);
-        let status_line = header.lines().next().unwrap_or_default();
-        if !status_line.contains(" 200") {
-            return Err(proxy_err(format!(
-                "http proxy CONNECT rejected: {status_line}"
-            )));
-        }
+            let mut buf = Vec::with_capacity(512);
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|e| proxy_err(format!("http proxy read failed: {e}")))?;
+                if n == 0 {
+                    return Err(proxy_err(
+                        "http proxy closed connection before CONNECT response",
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if buf.len() > 8192 {
+                    return Err(proxy_err(
+                        "http proxy CONNECT response header too large",
+                    ));
+                }
+            }
+
+            let header = String::from_utf8_lossy(&buf);
+            let status_line = header.lines().next().unwrap_or_default();
+            if !status_line.contains(" 200") {
+                return Err(proxy_err(format!(
+                    "http proxy CONNECT rejected: {status_line}"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| proxy_err("http proxy CONNECT handshake timed out"))??;
 
         Ok(Box::new(stream))
     }

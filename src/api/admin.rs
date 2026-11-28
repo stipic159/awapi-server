@@ -10,6 +10,7 @@ use crate::api::dto::{
     CreateTokenResponse, UpdateSessionRequest,
 };
 use crate::auth::{AdminAuth, generate_session_token};
+use crate::engine::net::validate_outbound_url;
 use crate::engine::proxy::{ProxyStreamDialer, check_proxy_alive};
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
@@ -35,6 +36,16 @@ pub async fn create_session(
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
     if req.name.trim().is_empty() {
         return Err(ApiError::BadRequest("session name must not be empty".into()));
+    }
+    if let Some(ref url) = req.proxy_url
+        && !url.trim().is_empty()
+    {
+        ProxyStreamDialer::parse(url)?;
+    }
+    if let Some(ref url) = req.webhook_url
+        && !url.trim().is_empty()
+    {
+        validate_outbound_url(url, state.config.allow_private_urls)?;
     }
 
     let session_id = format!("sess_{}", Uuid::new_v4().simple());
@@ -118,6 +129,12 @@ pub async fn delete_session(
 ) -> Result<StatusCode, ApiError> {
     state.manager.remove_slot(&id).await;
     state.sessions.delete_session(&id).await?;
+    let session_dir = state.config.session_dir(&id);
+    if tokio::fs::try_exists(&session_dir).await.unwrap_or(false)
+        && let Err(err) = tokio::fs::remove_dir_all(&session_dir).await
+    {
+        tracing::warn!(session_id = %id, error = %err, "failed to remove session directory on disk");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -236,6 +253,11 @@ pub async fn update_session(
         && !url.trim().is_empty()
     {
         ProxyStreamDialer::parse(url)?;
+    }
+    if let Some(Some(ref url)) = req.webhook_url
+        && !url.trim().is_empty()
+    {
+        validate_outbound_url(url, state.config.allow_private_urls)?;
     }
 
     let updated = state

@@ -131,13 +131,53 @@ fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox(next_retry_at);
+
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
         "#,
     )
     .map_err(map_diesel_err)?;
 
-    // Idempotent column migrations for existing databases.
-    let _ = conn.batch_execute("ALTER TABLE sessions ADD COLUMN s3_config_json TEXT;");
-    let _ = conn.batch_execute("ALTER TABLE sessions ADD COLUMN settings_json TEXT;");
+    let applied_version: Option<i64> = {
+        #[derive(QueryableByName)]
+        struct MaxVer {
+            #[diesel(sql_type = Nullable<BigInt>)]
+            v: Option<i64>,
+        }
+        diesel::sql_query("SELECT MAX(version) AS v FROM schema_migrations")
+            .get_result::<MaxVer>(conn)
+            .map_err(map_diesel_err)?
+            .v
+    };
+
+    if applied_version.unwrap_or(0) < 1 {
+        // Ensure legacy databases created before schema_migrations have these columns.
+        #[derive(QueryableByName)]
+        struct ColInfo {
+            #[diesel(sql_type = Text)]
+            name: String,
+        }
+        let cols: Vec<ColInfo> = diesel::sql_query("PRAGMA table_info(sessions);")
+            .load(conn)
+            .map_err(map_diesel_err)?;
+        let has_s3 = cols.iter().any(|c| c.name == "s3_config_json");
+        let has_settings = cols.iter().any(|c| c.name == "settings_json");
+        if !has_s3 {
+            conn.batch_execute("ALTER TABLE sessions ADD COLUMN s3_config_json TEXT;")
+                .map_err(map_diesel_err)?;
+        }
+        if !has_settings {
+            conn.batch_execute("ALTER TABLE sessions ADD COLUMN settings_json TEXT;")
+                .map_err(map_diesel_err)?;
+        }
+        let now = Utc::now().to_rfc3339();
+        diesel::sql_query("INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)")
+            .bind::<Text, _>(&now)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+    }
     Ok(())
 }
 

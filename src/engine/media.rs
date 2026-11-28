@@ -11,6 +11,7 @@ use whatsapp_rust::wacore::download::{Downloadable, MediaType};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::api::dto::{MediaKind, SendMediaMeta};
+use crate::engine::net::resolve_and_validate_url;
 use crate::error::ApiError;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -150,12 +151,15 @@ pub fn decode_base64_media(raw: &str, max_bytes: usize) -> Result<Vec<u8>, ApiEr
     Ok(bytes)
 }
 
-/// Downloads raw bytes from a remote HTTP(S) URL with size enforcement.
+/// Downloads raw bytes from a remote HTTP(S) URL with SSRF protection and size enforcement.
 pub async fn fetch_url_media(
     http: &reqwest::Client,
     url: &str,
     max_bytes: usize,
+    allow_private_urls: bool,
 ) -> Result<(Vec<u8>, Option<String>), ApiError> {
+    resolve_and_validate_url(url, allow_private_urls).await?;
+
     let resp = http
         .get(url)
         .send()
