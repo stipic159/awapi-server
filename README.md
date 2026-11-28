@@ -2,8 +2,6 @@
 
 Multi-session WhatsApp API gateway in Rust powered by [`whatsapp-rust`](../../whatsapp-rust), designed as a modern, drop-in alternative to `wuzapi` with scoped API tokens, WebSocket + Webhook event delivery, and Swagger/OpenAPI documentation.
 
-> Architecture details: see [ARCHITECTURE.md](./ARCHITECTURE.md).
-
 ## Features (Planned & In-Progress)
 
 - **Multi-Session Engine:** Run many isolated WhatsApp accounts in one process, with automatic reconnect on restart.
