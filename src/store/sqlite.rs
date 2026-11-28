@@ -10,8 +10,9 @@ use diesel::sql_types::{BigInt, Nullable, Text};
 use diesel::sqlite::SqliteConnection;
 
 use super::{
-    CreateSessionInput, CreateTokenInput, Scope, SessionRecord, SessionStore, SessionTokenRecord,
-    StoreError, TokenStore,
+    CreateProxyInput, CreateSessionInput, CreateTokenInput, ProxyPoolStore, ProxyRecord, S3Config,
+    Scope, SessionPatch, SessionRecord, SessionStore, SessionTokenRecord, StoreError, TokenStore,
+    WebhookOutboxRecord, WebhookOutboxStore,
 };
 
 /// SQLite-backed control-plane repository for sessions and scoped API tokens.
@@ -83,6 +84,7 @@ fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
             emit_offline_history INTEGER NOT NULL DEFAULT 0,
             ignore_from_me INTEGER NOT NULL DEFAULT 1,
             auto_connect INTEGER NOT NULL DEFAULT 1,
+            s3_config_json TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -104,9 +106,37 @@ fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_session_tokens_hash ON session_tokens(token_hash);
+
+        CREATE TABLE IF NOT EXISTS proxy_pool (
+            id TEXT PRIMARY KEY,
+            url TEXT NOT NULL UNIQUE,
+            label TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            healthy INTEGER,
+            last_checked_at TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS webhook_outbox (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            secret TEXT,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox(next_retry_at);
         "#,
     )
-    .map_err(map_diesel_err)
+    .map_err(map_diesel_err)?;
+
+    // Idempotent column migration for existing databases.
+    let _ = conn.batch_execute("ALTER TABLE sessions ADD COLUMN s3_config_json TEXT;");
+    Ok(())
 }
 
 #[derive(QueryableByName)]
@@ -131,6 +161,8 @@ struct SessionRow {
     ignore_from_me: i64,
     #[diesel(sql_type = BigInt)]
     auto_connect: i64,
+    #[diesel(sql_type = Nullable<Text>)]
+    s3_config_json: Option<String>,
     #[diesel(sql_type = Text)]
     created_at: String,
     #[diesel(sql_type = Text)]
@@ -143,6 +175,12 @@ impl TryFrom<SessionRow> for SessionRecord {
     fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
         let webhook_events: Vec<String> = serde_json::from_str(&row.webhook_events_json)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let s3_config: Option<S3Config> = row
+            .s3_config_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
             id: row.id,
             name: row.name,
@@ -154,6 +192,7 @@ impl TryFrom<SessionRow> for SessionRecord {
             emit_offline_history: row.emit_offline_history != 0,
             ignore_from_me: row.ignore_from_me != 0,
             auto_connect: row.auto_connect != 0,
+            s3_config,
             created_at: parse_rfc3339(&row.created_at)?,
             updated_at: parse_rfc3339(&row.updated_at)?,
         })
@@ -245,6 +284,7 @@ impl SessionStore for SqliteControlStore {
             emit_offline_history: input.emit_offline_history,
             ignore_from_me: input.ignore_from_me,
             auto_connect: input.auto_connect,
+            s3_config: None,
             created_at: now,
             updated_at: now,
         };
@@ -256,9 +296,9 @@ impl SessionStore for SqliteControlStore {
                 INSERT INTO sessions (
                     id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
                     webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
-                    created_at, updated_at
+                    s3_config_json, created_at, updated_at
                 )
-                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)
                 "#,
             )
             .bind::<Text, _>(&input.id)
@@ -288,7 +328,7 @@ impl SessionStore for SqliteControlStore {
                 r#"
                 SELECT id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
                        webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
-                       created_at, updated_at
+                       s3_config_json, created_at, updated_at
                 FROM sessions
                 WHERE id = ?1
                 "#,
@@ -308,7 +348,7 @@ impl SessionStore for SqliteControlStore {
                 r#"
                 SELECT id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
                        webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
-                       created_at, updated_at
+                       s3_config_json, created_at, updated_at
                 FROM sessions
                 ORDER BY created_at ASC
                 "#,
@@ -318,6 +358,90 @@ impl SessionStore for SqliteControlStore {
             rows.into_iter().map(SessionRecord::try_from).collect()
         })
         .await
+    }
+
+    async fn update_session(
+        &self,
+        id: &str,
+        patch: SessionPatch,
+    ) -> Result<SessionRecord, StoreError> {
+        let mut current = self
+            .get_session(id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("session '{id}'")))?;
+
+        if let Some(name) = patch.name {
+            if name.trim().is_empty() {
+                return Err(StoreError::InvalidInput("session name must not be empty".into()));
+            }
+            current.name = name.trim().to_string();
+        }
+        if let Some(proxy_url) = patch.proxy_url {
+            current.proxy_url = proxy_url;
+        }
+        if let Some(webhook_url) = patch.webhook_url {
+            current.webhook_url = webhook_url;
+        }
+        if let Some(webhook_secret) = patch.webhook_secret {
+            current.webhook_secret = webhook_secret;
+        }
+        if let Some(webhook_events) = patch.webhook_events {
+            current.webhook_events = webhook_events;
+        }
+        if let Some(emit) = patch.emit_offline_history {
+            current.emit_offline_history = emit;
+        }
+        if let Some(ignore) = patch.ignore_from_me {
+            current.ignore_from_me = ignore;
+        }
+        if let Some(auto) = patch.auto_connect {
+            current.auto_connect = auto;
+        }
+        if let Some(s3) = patch.s3_config {
+            current.s3_config = s3;
+        }
+        current.updated_at = Utc::now();
+
+        let webhook_events_json = serde_json::to_string(&current.webhook_events)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let s3_config_json = current
+            .s3_config
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let updated_str = current.updated_at.to_rfc3339();
+        let record_for_db = current.clone();
+
+        self.run_blocking(move |conn| {
+            diesel::sql_query(
+                r#"
+                UPDATE sessions
+                SET name = ?1, proxy_url = ?2, webhook_url = ?3, webhook_secret = ?4,
+                    webhook_events_json = ?5, emit_offline_history = ?6,
+                    ignore_from_me = ?7, auto_connect = ?8, s3_config_json = ?9,
+                    updated_at = ?10
+                WHERE id = ?11
+                "#,
+            )
+            .bind::<Text, _>(&record_for_db.name)
+            .bind::<Nullable<Text>, _>(&record_for_db.proxy_url)
+            .bind::<Nullable<Text>, _>(&record_for_db.webhook_url)
+            .bind::<Nullable<Text>, _>(&record_for_db.webhook_secret)
+            .bind::<Text, _>(&webhook_events_json)
+            .bind::<BigInt, _>(record_for_db.emit_offline_history as i64)
+            .bind::<BigInt, _>(record_for_db.ignore_from_me as i64)
+            .bind::<BigInt, _>(record_for_db.auto_connect as i64)
+            .bind::<Nullable<Text>, _>(&s3_config_json)
+            .bind::<Text, _>(&updated_str)
+            .bind::<Text, _>(&record_for_db.id)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(current)
     }
 
     async fn update_session_phone_jid(
@@ -506,6 +630,276 @@ impl TokenStore for SqliteControlStore {
             diesel::sql_query("UPDATE session_tokens SET last_used_at = ?1 WHERE id = ?2")
                 .bind::<Text, _>(&now)
                 .bind::<Text, _>(&token_id)
+                .execute(conn)
+                .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[derive(QueryableByName)]
+struct ProxyRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Text)]
+    url: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    label: Option<String>,
+    #[diesel(sql_type = BigInt)]
+    enabled: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    healthy: Option<i64>,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_checked_at: Option<String>,
+    #[diesel(sql_type = Text)]
+    created_at: String,
+}
+
+impl TryFrom<ProxyRow> for ProxyRecord {
+    type Error = StoreError;
+
+    fn try_from(row: ProxyRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            url: row.url,
+            label: row.label,
+            enabled: row.enabled != 0,
+            healthy: row.healthy.map(|v| v != 0),
+            last_checked_at: row
+                .last_checked_at
+                .as_deref()
+                .map(parse_rfc3339)
+                .transpose()?,
+            created_at: parse_rfc3339(&row.created_at)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ProxyPoolStore for SqliteControlStore {
+    async fn add_proxy(&self, input: CreateProxyInput) -> Result<ProxyRecord, StoreError> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let record = ProxyRecord {
+            id: input.id.clone(),
+            url: input.url.clone(),
+            label: input.label.clone(),
+            enabled: input.enabled,
+            healthy: None,
+            last_checked_at: None,
+            created_at: now,
+        };
+
+        self.run_blocking(move |conn| {
+            diesel::sql_query(
+                r#"
+                INSERT INTO proxy_pool (id, url, label, enabled, healthy, last_checked_at, created_at)
+                VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)
+                "#,
+            )
+            .bind::<Text, _>(&input.id)
+            .bind::<Text, _>(&input.url)
+            .bind::<Nullable<Text>, _>(&input.label)
+            .bind::<BigInt, _>(input.enabled as i64)
+            .bind::<Text, _>(&now_str)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(record)
+    }
+
+    async fn list_proxies(&self) -> Result<Vec<ProxyRecord>, StoreError> {
+        self.run_blocking(|conn| {
+            let rows = diesel::sql_query(
+                "SELECT id, url, label, enabled, healthy, last_checked_at, created_at FROM proxy_pool ORDER BY created_at ASC",
+            )
+            .load::<ProxyRow>(conn)
+            .map_err(map_diesel_err)?;
+            rows.into_iter().map(ProxyRecord::try_from).collect()
+        })
+        .await
+    }
+
+    async fn get_proxy(&self, id: &str) -> Result<Option<ProxyRecord>, StoreError> {
+        let id = id.to_string();
+        self.run_blocking(move |conn| {
+            let row = diesel::sql_query(
+                "SELECT id, url, label, enabled, healthy, last_checked_at, created_at FROM proxy_pool WHERE id = ?1",
+            )
+            .bind::<Text, _>(&id)
+            .get_result::<ProxyRow>(conn)
+            .optional()
+            .map_err(map_diesel_err)?;
+            row.map(ProxyRecord::try_from).transpose()
+        })
+        .await
+    }
+
+    async fn update_proxy_health(&self, id: &str, healthy: bool) -> Result<(), StoreError> {
+        let id = id.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            let changed = diesel::sql_query(
+                "UPDATE proxy_pool SET healthy = ?1, last_checked_at = ?2 WHERE id = ?3",
+            )
+            .bind::<BigInt, _>(healthy as i64)
+            .bind::<Text, _>(&now)
+            .bind::<Text, _>(&id)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("proxy '{id}'")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_proxy(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.run_blocking(move |conn| {
+            let changed = diesel::sql_query("DELETE FROM proxy_pool WHERE id = ?1")
+                .bind::<Text, _>(&id)
+                .execute(conn)
+                .map_err(map_diesel_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("proxy '{id}'")));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[derive(QueryableByName)]
+struct OutboxRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Text)]
+    session_id: String,
+    #[diesel(sql_type = Text)]
+    url: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    secret: Option<String>,
+    #[diesel(sql_type = Text)]
+    event_type: String,
+    #[diesel(sql_type = Text)]
+    payload_json: String,
+    #[diesel(sql_type = BigInt)]
+    attempts: i64,
+    #[diesel(sql_type = Text)]
+    next_retry_at: String,
+    #[diesel(sql_type = Text)]
+    created_at: String,
+}
+
+impl TryFrom<OutboxRow> for WebhookOutboxRecord {
+    type Error = StoreError;
+
+    fn try_from(row: OutboxRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            session_id: row.session_id,
+            url: row.url,
+            secret: row.secret,
+            event_type: row.event_type,
+            payload_json: row.payload_json,
+            attempts: row.attempts.max(0) as u32,
+            next_retry_at: parse_rfc3339(&row.next_retry_at)?,
+            created_at: parse_rfc3339(&row.created_at)?,
+        })
+    }
+}
+
+#[async_trait]
+impl WebhookOutboxStore for SqliteControlStore {
+    async fn enqueue_outbox(&self, record: WebhookOutboxRecord) -> Result<(), StoreError> {
+        let next_retry_str = record.next_retry_at.to_rfc3339();
+        let created_str = record.created_at.to_rfc3339();
+        self.run_blocking(move |conn| {
+            diesel::sql_query(
+                r#"
+                INSERT INTO webhook_outbox (
+                    id, session_id, url, secret, event_type, payload_json,
+                    attempts, next_retry_at, created_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+            )
+            .bind::<Text, _>(&record.id)
+            .bind::<Text, _>(&record.session_id)
+            .bind::<Text, _>(&record.url)
+            .bind::<Nullable<Text>, _>(&record.secret)
+            .bind::<Text, _>(&record.event_type)
+            .bind::<Text, _>(&record.payload_json)
+            .bind::<BigInt, _>(record.attempts as i64)
+            .bind::<Text, _>(&next_retry_str)
+            .bind::<Text, _>(&created_str)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_due_outbox(
+        &self,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<WebhookOutboxRecord>, StoreError> {
+        let now_str = now.to_rfc3339();
+        let limit = limit as i64;
+        self.run_blocking(move |conn| {
+            let rows = diesel::sql_query(
+                r#"
+                SELECT id, session_id, url, secret, event_type, payload_json,
+                       attempts, next_retry_at, created_at
+                FROM webhook_outbox
+                WHERE next_retry_at <= ?1
+                ORDER BY next_retry_at ASC
+                LIMIT ?2
+                "#,
+            )
+            .bind::<Text, _>(&now_str)
+            .bind::<BigInt, _>(limit)
+            .load::<OutboxRow>(conn)
+            .map_err(map_diesel_err)?;
+            rows.into_iter().map(WebhookOutboxRecord::try_from).collect()
+        })
+        .await
+    }
+
+    async fn mark_outbox_retry(
+        &self,
+        id: &str,
+        attempts: u32,
+        next_retry_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let id = id.to_string();
+        let next_retry_str = next_retry_at.to_rfc3339();
+        self.run_blocking(move |conn| {
+            diesel::sql_query(
+                "UPDATE webhook_outbox SET attempts = ?1, next_retry_at = ?2 WHERE id = ?3",
+            )
+            .bind::<BigInt, _>(attempts as i64)
+            .bind::<Text, _>(&next_retry_str)
+            .bind::<Text, _>(&id)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_outbox(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.run_blocking(move |conn| {
+            diesel::sql_query("DELETE FROM webhook_outbox WHERE id = ?1")
+                .bind::<Text, _>(&id)
                 .execute(conn)
                 .map_err(map_diesel_err)?;
             Ok(())

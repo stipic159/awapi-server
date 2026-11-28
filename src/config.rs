@@ -10,6 +10,7 @@ pub struct AppConfig {
     pub log_level: String,
     pub max_media_bytes: usize,
     pub ws_buffer: usize,
+    pub default_proxy: Option<String>,
 }
 
 impl AppConfig {
@@ -45,6 +46,11 @@ impl AppConfig {
             .filter(|&v| v > 0)
             .unwrap_or(512);
 
+        let default_proxy = std::env::var("AWAPI_DEFAULT_PROXY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             addr,
             admin_token,
@@ -52,6 +58,7 @@ impl AppConfig {
             log_level,
             max_media_bytes,
             ws_buffer,
+            default_proxy,
         })
     }
 

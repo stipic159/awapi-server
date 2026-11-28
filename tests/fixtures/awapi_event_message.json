@@ -1,0 +1,18 @@
+{
+  "type": "message",
+  "id": "MSG123",
+  "session_id": "sess_demo",
+  "chat_jid": "79991234567@s.whatsapp.net",
+  "sender_jid": "79991234567@s.whatsapp.net",
+  "sender_pn": "79991234567",
+  "push_name": "Alice",
+  "from_me": false,
+  "is_group": false,
+  "timestamp": "2026-11-28T10:00:00Z",
+  "reply_to_id": null,
+  "mentioned_jids": [],
+  "text": "hello",
+  "media": null,
+  "location": null,
+  "poll": null
+}

@@ -1,11 +1,16 @@
 pub mod admin;
+pub mod call;
+pub mod chat;
 pub mod dto;
+pub mod group;
+pub mod media;
 pub mod session;
+pub mod user;
 pub mod ws;
 
 use std::sync::Arc;
 
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -39,15 +44,51 @@ impl Modify for SecurityAddon {
         health,
         admin::create_session,
         admin::list_sessions,
+        admin::update_session,
         admin::delete_session,
         admin::create_token,
         admin::list_tokens,
         admin::revoke_token,
+        admin::add_proxy,
+        admin::list_proxies,
+        admin::delete_proxy,
         session::status,
         session::connect,
         session::disconnect,
+        session::logout,
         session::qr,
+        session::pair,
         session::token_me,
+        session::get_webhook,
+        session::update_webhook,
+        session::update_proxy,
+        session::get_s3_config,
+        session::update_s3_config,
+        chat::send_text,
+        chat::react,
+        chat::edit,
+        chat::delete,
+        chat::mark_read,
+        chat::presence,
+        chat::send_poll,
+        chat::poll_vote,
+        chat::send_location,
+        chat::send_contact,
+        media::send_media,
+        media::download_media,
+        group::create_group,
+        group::list_groups,
+        group::get_group,
+        group::invite_link,
+        group::update_participants,
+        group::update_settings,
+        user::check_users,
+        user::user_info,
+        user::get_avatar,
+        user::block_user,
+        user::unblock_user,
+        user::blocklist,
+        call::reject_call,
     ),
     modifiers(&SecurityAddon),
     tags(
@@ -68,12 +109,16 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-/// Builds the Axum router with Swagger UI (`/docs`), admin routes, session routes, and `/ws`.
+/// Builds the Axum router with Swagger UI (`/docs`), admin routes, session routes,
+/// `/chat/*`, `/media/*`, `/group/*`, and `/ws`.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/admin/sessions", post(admin::create_session).get(admin::list_sessions))
-        .route("/admin/sessions/{id}", delete(admin::delete_session))
+        .route(
+            "/admin/sessions/{id}",
+            patch(admin::update_session).delete(admin::delete_session),
+        )
         .route(
             "/admin/sessions/{id}/tokens",
             post(admin::create_token).get(admin::list_tokens),
@@ -82,14 +127,219 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/sessions/{id}/tokens/{token_id}",
             delete(admin::revoke_token),
         )
+        .route(
+            "/admin/proxy-pool",
+            post(admin::add_proxy).get(admin::list_proxies),
+        )
+        .route("/admin/proxy-pool/{id}", delete(admin::delete_proxy))
         .route("/session/status", get(session::status))
         .route("/session/connect", post(session::connect))
         .route("/session/disconnect", post(session::disconnect))
+        .route("/session/logout", post(session::logout))
         .route("/session/qr", get(session::qr))
+        .route("/session/pair", post(session::pair))
         .route("/session/tokens/me", get(session::token_me))
+        .route(
+            "/session/webhook",
+            get(session::get_webhook).put(session::update_webhook),
+        )
+        .route("/session/proxy", put(session::update_proxy))
+        .route(
+            "/session/s3/config",
+            get(session::get_s3_config).put(session::update_s3_config),
+        )
+        .route("/chat/send/text", post(chat::send_text))
+        .route("/chat/react", post(chat::react))
+        .route("/chat/edit", post(chat::edit))
+        .route("/chat/delete", post(chat::delete))
+        .route("/chat/markread", post(chat::mark_read))
+        .route("/chat/presence", post(chat::presence))
+        .route("/chat/send/poll", post(chat::send_poll))
+        .route("/chat/poll/vote", post(chat::poll_vote))
+        .route("/chat/send/location", post(chat::send_location))
+        .route("/chat/send/contact", post(chat::send_contact))
+        .route("/media/send", post(media::send_media))
+        .route("/media/download", post(media::download_media))
+        .route("/group/create", post(group::create_group))
+        .route("/group/list", get(group::list_groups))
+        .route("/group/{jid}", get(group::get_group))
+        .route("/group/{jid}/invitelink", get(group::invite_link))
+        .route("/group/{jid}/participants", post(group::update_participants))
+        .route("/group/{jid}/settings", patch(group::update_settings))
+        .route("/user/check", post(user::check_users))
+        .route("/user/info", post(user::user_info))
+        .route("/user/{jid}/avatar", get(user::get_avatar))
+        .route("/user/block", post(user::block_user))
+        .route("/user/unblock", post(user::unblock_user))
+        .route("/user/blocklist", get(user::blocklist))
+        .route("/call/reject", post(call::reject_call))
         .route("/ws", get(ws::ws_handler))
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    use crate::config::AppConfig;
+    use crate::engine::SessionManager;
+    use crate::engine::ratelimit::RateLimiter;
+    use crate::store::sqlite::SqliteControlStore;
+    use crate::webhook::WebhookDispatcher;
+
+    async fn test_app() -> (Router, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let config = AppConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            admin_token: "test-admin-secret".into(),
+            data_dir: dir.path().to_path_buf(),
+            log_level: "error".into(),
+            max_media_bytes: 1024 * 1024,
+            ws_buffer: 64,
+            default_proxy: None,
+        };
+        let http = reqwest::Client::new();
+        let store = Arc::new(SqliteControlStore::open(&config.control_db_path()).await.unwrap());
+        let webhook = Arc::new(WebhookDispatcher::start(http.clone(), Some(store.clone())));
+        let manager = Arc::new(SessionManager::new(config.clone(), store.clone(), webhook));
+        let state = Arc::new(AppState {
+            config,
+            sessions: store.clone(),
+            tokens: store.clone(),
+            proxies: store,
+            manager,
+            http,
+            rate_limiter: Arc::new(RateLimiter::new()),
+        });
+        (router(state), dir)
+    }
+
+    #[tokio::test]
+    async fn health_and_openapi_routes_work() {
+        let (app, _dir) = test_app().await;
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let openapi_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api-docs/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(openapi_resp.status(), StatusCode::OK);
+        let body = to_bytes(openapi_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let paths = json["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/user/check"));
+        assert!(paths.contains_key("/call/reject"));
+        assert!(paths.contains_key("/admin/proxy-pool"));
+        assert!(paths.contains_key("/session/pair"));
+    }
+
+    #[tokio::test]
+    async fn admin_session_proxy_pool_and_scoped_session_routes() {
+        let (app, _dir) = test_app().await;
+
+        // 1. Admin auth required
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Create session
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/sessions")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"Test Bot","auto_connect":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&created_bytes).unwrap();
+        let session_id = created["session"]["id"].as_str().unwrap().to_string();
+        let owner_token = created["initial_token"].as_str().unwrap().to_string();
+
+        // 3. Patch session
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/admin/sessions/{session_id}"))
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"Renamed Bot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+
+        // 4. Add & list proxy pool
+        let proxy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/proxy-pool")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"url":"socks5://127.0.0.1:1080","label":"local"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_resp.status(), StatusCode::CREATED);
+
+        // 5. Session S3 config PUT & GET
+        let s3_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/session/s3/config")
+                    .header("Authorization", format!("Bearer {owner_token}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"endpoint":"https://s3.example.com","bucket":"wa-media","region":"us-east-1","access_key":"AKIA","secret_key":"SECRET"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s3_put.status(), StatusCode::OK);
+        let s3_bytes = to_bytes(s3_put.into_body(), 1024 * 1024).await.unwrap();
+        let s3_json: serde_json::Value = serde_json::from_slice(&s3_bytes).unwrap();
+        assert_eq!(s3_json["configured"], true);
+        assert_eq!(s3_json["secret_key_set"], true);
+    }
 }

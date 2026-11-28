@@ -5,6 +5,7 @@ mod engine;
 mod error;
 mod state;
 mod store;
+mod webhook;
 
 use std::sync::Arc;
 
@@ -13,8 +14,10 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::AppConfig;
 use crate::engine::SessionManager;
+use crate::engine::ratelimit::RateLimiter;
 use crate::state::AppState;
 use crate::store::sqlite::SqliteControlStore;
+use crate::webhook::WebhookDispatcher;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,15 +30,31 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
     let control_store = Arc::new(SqliteControlStore::open(&config.control_db_path()).await?);
-    let manager = Arc::new(SessionManager::new(config.clone(), control_store.clone()));
+    let webhook = Arc::new(WebhookDispatcher::start(
+        http.clone(),
+        Some(control_store.clone()),
+    ));
+    let rate_limiter = Arc::new(RateLimiter::new());
+
+    let manager = Arc::new(SessionManager::new(
+        config.clone(),
+        control_store.clone(),
+        webhook,
+    ));
     manager.restore_sessions().await?;
 
     let state = Arc::new(AppState {
         config: config.clone(),
         sessions: control_store.clone(),
-        tokens: control_store,
+        tokens: control_store.clone(),
+        proxies: control_store,
         manager,
+        http,
+        rate_limiter,
     });
 
     let app = api::router(state);

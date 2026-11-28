@@ -6,13 +6,16 @@ use axum::http::StatusCode;
 use uuid::Uuid;
 
 use crate::api::dto::{
-    CreateSessionRequest, CreateSessionResponse, CreateTokenRequest, CreateTokenResponse,
+    AddProxyRequest, CreateSessionRequest, CreateSessionResponse, CreateTokenRequest,
+    CreateTokenResponse, UpdateSessionRequest,
 };
 use crate::auth::{AdminAuth, generate_session_token};
+use crate::engine::proxy::{ProxyStreamDialer, check_proxy_alive};
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 use crate::store::{
-    CreateSessionInput, CreateTokenInput, Scope, SessionRecord, SessionTokenRecord,
+    CreateProxyInput, CreateSessionInput, CreateTokenInput, ProxyRecord, Scope, SessionPatch,
+    SessionRecord, SessionTokenRecord,
 };
 
 #[utoipa::path(
@@ -207,5 +210,119 @@ pub async fn revoke_token(
     Path((session_id, token_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     state.tokens.revoke_token(&session_id, &token_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    patch,
+    path = "/admin/sessions/{id}",
+    params(("id" = String, Path, description = "Session ID")),
+    request_body = UpdateSessionRequest,
+    responses(
+        (status = 200, description = "Session updated", body = SessionRecord),
+        (status = 404, description = "Not found", body = ErrorBody)
+    ),
+    security(("admin_bearer" = []))
+)]
+pub async fn update_session(
+    _admin: AdminAuth,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateSessionRequest>,
+) -> Result<Json<SessionRecord>, ApiError> {
+    if let Some(Some(ref url)) = req.proxy_url
+        && !url.trim().is_empty()
+    {
+        ProxyStreamDialer::parse(url)?;
+    }
+
+    let updated = state
+        .sessions
+        .update_session(
+            &id,
+            SessionPatch {
+                name: req.name,
+                proxy_url: req.proxy_url,
+                webhook_url: req.webhook_url,
+                webhook_secret: req.webhook_secret,
+                webhook_events: req.webhook_events,
+                emit_offline_history: req.emit_offline_history,
+                ignore_from_me: req.ignore_from_me,
+                auto_connect: req.auto_connect,
+                s3_config: None,
+            },
+        )
+        .await?;
+
+    state.manager.update_slot_record(updated.clone()).await;
+    Ok(Json(updated))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/proxy-pool",
+    request_body = AddProxyRequest,
+    responses(
+        (status = 201, description = "Proxy added to pool", body = ProxyRecord),
+        (status = 400, description = "Invalid proxy URL", body = ErrorBody)
+    ),
+    security(("admin_bearer" = []))
+)]
+pub async fn add_proxy(
+    _admin: AdminAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddProxyRequest>,
+) -> Result<(StatusCode, Json<ProxyRecord>), ApiError> {
+    ProxyStreamDialer::parse(&req.url)?;
+    let id = format!("prx_{}", Uuid::new_v4().simple());
+    let mut record = state
+        .proxies
+        .add_proxy(CreateProxyInput {
+            id: id.clone(),
+            url: req.url.trim().to_string(),
+            label: req.label,
+            enabled: req.enabled,
+        })
+        .await?;
+
+    if req.check_alive {
+        let healthy = check_proxy_alive(&record.url).await;
+        let _ = state.proxies.update_proxy_health(&id, healthy).await;
+        record = state.proxies.get_proxy(&id).await?.unwrap_or(record);
+    }
+
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/proxy-pool",
+    responses((status = 200, description = "List proxy pool", body = [ProxyRecord])),
+    security(("admin_bearer" = []))
+)]
+pub async fn list_proxies(
+    _admin: AdminAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<ProxyRecord>>, ApiError> {
+    let proxies = state.proxies.list_proxies().await?;
+    Ok(Json(proxies))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/admin/proxy-pool/{id}",
+    params(("id" = String, Path, description = "Proxy ID")),
+    responses(
+        (status = 204, description = "Proxy deleted"),
+        (status = 404, description = "Not found", body = ErrorBody)
+    ),
+    security(("admin_bearer" = []))
+)]
+pub async fn delete_proxy(
+    _admin: AdminAuth,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.proxies.delete_proxy(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

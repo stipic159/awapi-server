@@ -124,11 +124,12 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awapi-server"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "diesel",
  "dotenvy",
@@ -142,12 +143,15 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-socks",
  "tower",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "ureq",
+ "url",
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",
@@ -1354,7 +1358,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link",
 ]
@@ -1727,7 +1731,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "web-time",
@@ -1750,7 +1754,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
@@ -1981,7 +1985,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2513,11 +2517,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.21",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2621,6 +2645,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-socks"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7e2948f60dbe26b35f2c7fb74ac2854c1fddded0fe9d7548fcc674a246f7615"
+dependencies = [
+ "either",
+ "futures-util",
+ "thiserror 1.0.69",
  "tokio",
 ]
 
@@ -2816,7 +2852,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3020,7 +3056,7 @@ dependencies = [
  "smallvec",
  "smoothutf8",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "wacore-appstate",
  "wacore-binary",
  "wacore-derive",
@@ -3043,7 +3079,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "wacore-binary",
  "wacore-libsignal",
  "waproto",
@@ -3097,7 +3133,7 @@ dependencies = [
  "serde",
  "sha2 0.11.2",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "wacore-binary",
  "waproto",
  "zeroize",
@@ -3112,7 +3148,7 @@ dependencies = [
  "log",
  "rand 0.10.4",
  "sha2 0.11.2",
- "thiserror",
+ "thiserror 2.0.21",
  "wacore-binary",
  "wacore-libsignal",
  "waproto",
@@ -3147,7 +3183,7 @@ dependencies = [
  "heck",
  "serde",
  "sha2 0.11.2",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3285,7 +3321,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "smallvec",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "wacore",
  "wacore-binary",
@@ -3309,7 +3345,7 @@ dependencies = [
  "scheduled-thread-pool",
  "serde_json",
  "sha2 0.11.2",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "wacore",
  "wacore-binary",
@@ -3327,7 +3363,7 @@ dependencies = [
  "http",
  "log",
  "rustls",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-websockets",
@@ -3340,7 +3376,7 @@ name = "whatsapp-rust-ureq-http-client"
 version = "0.7.0"
 dependencies = [
  "async-trait",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio",
  "ureq",
  "wacore",

@@ -1,0 +1,9 @@
+{
+  "type": "session_status",
+  "session_id": "sess_demo",
+  "state": "qr_pending",
+  "qr_code": "2@demo-qr-payload",
+  "pair_code": null,
+  "reason": null,
+  "timestamp": "2026-11-28T10:00:00Z"
+}

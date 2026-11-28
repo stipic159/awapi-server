@@ -55,24 +55,24 @@ Data (control-plane `awapi.db` and per-session `wa.db` / media) is persisted in 
 | `AWAPI_LOG_LEVEL` | `info,awapi_server=debug` | `RUST_LOG` filter string |
 | `AWAPI_MAX_MEDIA_BYTES` | `52428800` | Max media upload/download size in bytes (50 MiB) |
 | `AWAPI_WS_BUFFER` | `512` | Per-session broadcast channel capacity for WS events |
+| `AWAPI_DEFAULT_PROXY` | *(none)* | Fallback proxy URL (`http://...` or `socks5://...`) for sessions without explicit `proxy_url` |
 
 ## Authentication
 
 - **Admin routes (`/admin/*`):** pass `Authorization: Bearer <AWAPI_ADMIN_TOKEN>` or `X-Admin-Token: <AWAPI_ADMIN_TOKEN>`.
-- **Session routes (`/session/*`, `/chat/*`, `/media/*`, `/group/*`, `/user/*`, `/ws`):** pass `Authorization: Bearer <SESSION_TOKEN>` or `Token: <SESSION_TOKEN>` (also `?token=<SESSION_TOKEN>` for WebSocket clients that cannot set headers).
+- **Session routes (`/session/*`, `/chat/*`, `/media/*`, `/group/*`, `/user/*`, `/call/*`, `/ws`):** pass `Authorization: Bearer <SESSION_TOKEN>` or `Token: <SESSION_TOKEN>` (also `?token=<SESSION_TOKEN>` for WebSocket clients that cannot set headers).
 
-## API Overview (Initial Base)
+## API Overview
 
 - `GET /health` — liveness & version check
-- `GET /docs` — Swagger UI
-- `POST /admin/sessions` — create session + initial full-access token
-- `GET /admin/sessions` — list sessions
-- `DELETE /admin/sessions/{id}` — delete session
-- `POST /admin/sessions/{id}/tokens` — issue a scoped token
-- `GET /admin/sessions/{id}/tokens` — list tokens for a session
-- `DELETE /admin/sessions/{id}/tokens/{token_id}` — revoke a token
-- `GET /session/status` — current session state & token info
-- `POST /session/connect` — start/connect WhatsApp engine
-- `POST /session/disconnect` — disconnect WhatsApp engine
-- `GET /session/qr` — get current QR code string (when pairing)
-- `GET /ws` — WebSocket event stream
+- `GET /docs` — Swagger UI (`/api-docs/openapi.json`)
+- **Admin:**
+  - `POST/GET /admin/sessions`, `PATCH/DELETE /admin/sessions/{id}`
+  - `POST/GET /admin/sessions/{id}/tokens`, `DELETE /admin/sessions/{id}/tokens/{token_id}`
+  - `POST/GET /admin/proxy-pool`, `DELETE /admin/proxy-pool/{id}`
+- **Session:** `GET /session/status`, `POST /session/connect`, `POST /session/disconnect`, `POST /session/logout`, `GET /session/qr`, `POST /session/pair`, `GET /session/tokens/me`, `GET/PUT /session/webhook`, `PUT /session/proxy`, `GET/PUT /session/s3/config`
+- **Chat:** `POST /chat/send/text`, `/chat/react`, `/chat/edit`, `/chat/delete`, `/chat/markread`, `/chat/presence`, `/chat/send/poll`, `/chat/poll/vote`, `/chat/send/location`, `/chat/send/contact`
+- **Media:** `POST /media/send` (`multipart`/`base64`/`url`), `POST /media/download` (with optional S3 upload)
+- **Groups:** `POST /group/create`, `GET /group/list`, `GET /group/{jid}`, `GET /group/{jid}/invitelink`, `POST /group/{jid}/participants`, `PATCH /group/{jid}/settings`
+- **Users & Calls:** `POST /user/check`, `POST /user/info`, `GET /user/{jid}/avatar`, `POST /user/block`, `POST /user/unblock`, `GET /user/blocklist`, `POST /call/reject`
+- **Events:** `GET /ws` — WebSocket event stream

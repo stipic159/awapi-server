@@ -71,6 +71,144 @@ pub struct QrResponse {
     pub qr_code: Option<String>,
 }
 
+// ============================================================================
+// Events (WS & Webhook contract)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    Document,
+    Sticker,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MediaMeta {
+    pub kind: MediaKind,
+    pub mimetype: String,
+    pub filename: Option<String>,
+    pub size: u64,
+    pub caption: Option<String>,
+    pub is_voice_note: bool,
+    pub media_handle: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LocationData {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub name: Option<String>,
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PollData {
+    pub question: String,
+    pub options: Vec<String>,
+    pub selectable_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct IncomingMessage {
+    pub id: String,
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub sender_pn: Option<String>,
+    pub push_name: Option<String>,
+    pub from_me: bool,
+    pub is_group: bool,
+    pub timestamp: DateTime<Utc>,
+    pub reply_to_id: Option<String>,
+    pub mentioned_jids: Vec<String>,
+    pub text: Option<String>,
+    pub media: Option<MediaMeta>,
+    pub location: Option<LocationData>,
+    pub poll: Option<PollData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReactionEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub sender_pn: Option<String>,
+    pub target_message_id: String,
+    /// Empty string means reaction was removed.
+    pub emoji: String,
+    pub from_me: bool,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MessageEditedEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub message_id: String,
+    pub new_text: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MessageDeletedEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: Option<String>,
+    pub message_id: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Delivery,
+    Read,
+    Played,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReceiptEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: Option<String>,
+    pub kind: ReceiptKind,
+    pub message_ids: Vec<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatPresenceKind {
+    Composing,
+    Recording,
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ChatPresenceEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub state: ChatPresenceKind,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CallEvent {
+    pub session_id: String,
+    pub call_id: String,
+    pub from_jid: String,
+    pub call_creator_jid: Option<String>,
+    pub action: String,
+    pub is_video: bool,
+    pub timestamp: DateTime<Utc>,
+}
+
 /// Typed event envelope pushed over WebSocket (`/ws`) and Webhooks.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -83,4 +221,440 @@ pub enum AwapiEvent {
         reason: Option<String>,
         timestamp: DateTime<Utc>,
     },
+    Message(IncomingMessage),
+    Reaction(ReactionEvent),
+    MessageEdited(MessageEditedEvent),
+    MessageDeleted(MessageDeletedEvent),
+    Receipt(ReceiptEvent),
+    ChatPresence(ChatPresenceEvent),
+    Call(CallEvent),
+    Lagged {
+        skipped: u64,
+    },
+}
+
+impl AwapiEvent {
+    /// Returns the snake_case event type tag used for webhook filtering and headers.
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            Self::SessionStatus { .. } => "session_status",
+            Self::Message(_) => "message",
+            Self::Reaction(_) => "reaction",
+            Self::MessageEdited(_) => "message_edited",
+            Self::MessageDeleted(_) => "message_deleted",
+            Self::Receipt(_) => "receipt",
+            Self::ChatPresence(_) => "chat_presence",
+            Self::Call(_) => "call",
+            Self::Lagged { .. } => "lagged",
+        }
+    }
+
+    /// Returns the chat JID associated with this event, if any (used for JID ACL filtering).
+    pub fn chat_jid(&self) -> Option<&str> {
+        match self {
+            Self::Message(m) => Some(&m.chat_jid),
+            Self::Reaction(r) => Some(&r.chat_jid),
+            Self::MessageEdited(e) => Some(&e.chat_jid),
+            Self::MessageDeleted(d) => Some(&d.chat_jid),
+            Self::Receipt(r) => Some(&r.chat_jid),
+            Self::ChatPresence(p) => Some(&p.chat_jid),
+            Self::Call(c) => Some(&c.from_jid),
+            Self::SessionStatus { .. } | Self::Lagged { .. } => None,
+        }
+    }
+}
+
+// ============================================================================
+// Chat & Media Requests / Responses
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendTextRequest {
+    pub to: String,
+    pub text: String,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub mentioned_jids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendReactionRequest {
+    pub to: String,
+    pub message_id: String,
+    /// Empty string removes the reaction.
+    pub emoji: String,
+    #[serde(default)]
+    pub from_me: Option<bool>,
+    #[serde(default)]
+    pub participant_jid: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct EditMessageRequest {
+    pub to: String,
+    pub message_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DeleteMessageRequest {
+    pub to: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub from_me: Option<bool>,
+    #[serde(default)]
+    pub participant_jid: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MarkReadRequest {
+    pub to: String,
+    pub message_ids: Vec<String>,
+    #[serde(default)]
+    pub sender_jid: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PresenceRequest {
+    pub to: String,
+    pub state: ChatPresenceKind,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendPollRequest {
+    pub to: String,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default = "default_one")]
+    pub selectable_count: u32,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PollVoteRequest {
+    pub to: String,
+    pub poll_message_id: String,
+    /// 32-byte poll encryption secret as 64 hex chars.
+    pub message_secret: String,
+    pub selected_options: Vec<String>,
+    #[serde(default)]
+    pub poll_creator_jid: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendLocationRequest {
+    pub to: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendContactRequest {
+    pub to: String,
+    pub display_name: String,
+    pub vcard: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MessageSentResponse {
+    pub message_id: String,
+    pub chat_jid: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendMediaMeta {
+    pub to: String,
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub mimetype: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub is_voice_note: bool,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendMediaJsonRequest {
+    #[serde(flatten)]
+    pub meta: SendMediaMeta,
+    #[serde(default)]
+    pub base64: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DownloadMediaRequest {
+    pub media_handle: String,
+}
+
+// ============================================================================
+// Group Requests / Responses
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateGroupRequest {
+    pub subject: String,
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupParticipantDto {
+    pub jid: String,
+    pub phone_number: Option<String>,
+    pub is_admin: bool,
+    pub is_super_admin: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupOverviewDto {
+    pub jid: String,
+    pub subject: String,
+    pub participant_count: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupInfoResponse {
+    pub jid: String,
+    pub subject: String,
+    pub description: Option<String>,
+    pub owner_jid: Option<String>,
+    pub is_locked: bool,
+    pub is_announce: bool,
+    pub ephemeral_seconds: Option<u32>,
+    pub participants: Vec<GroupParticipantDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct GroupInviteLinkResponse {
+    pub jid: String,
+    pub invite_link: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupParticipantAction {
+    Add,
+    Remove,
+    Promote,
+    Demote,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct GroupParticipantsRequest {
+    pub action: GroupParticipantAction,
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct GroupSettingsRequest {
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub announce: Option<bool>,
+    #[serde(default)]
+    pub ephemeral_seconds: Option<u32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+// ============================================================================
+// Session & Admin Extensions
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateSessionRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<Option<String>>,
+    #[serde(default)]
+    pub webhook_url: Option<Option<String>>,
+    #[serde(default)]
+    pub webhook_secret: Option<Option<String>>,
+    #[serde(default)]
+    pub webhook_events: Option<Vec<String>>,
+    #[serde(default)]
+    pub emit_offline_history: Option<bool>,
+    #[serde(default)]
+    pub ignore_from_me: Option<bool>,
+    #[serde(default)]
+    pub auto_connect: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AddProxyRequest {
+    pub url: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub check_alive: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PairCodeRequest {
+    pub phone_number: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PairCodeResponse {
+    pub session_id: String,
+    pub pair_code: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateWebhookRequest {
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub webhook_events: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WebhookConfigResponse {
+    pub webhook_url: Option<String>,
+    pub webhook_secret_set: bool,
+    pub webhook_events: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateProxyRequest {
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateS3ConfigRequest {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    #[serde(default)]
+    pub public_url_prefix: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct S3ConfigResponse {
+    pub configured: bool,
+    pub endpoint: Option<String>,
+    pub bucket: Option<String>,
+    pub region: Option<String>,
+    pub access_key: Option<String>,
+    pub secret_key_set: bool,
+    pub public_url_prefix: Option<String>,
+    pub enabled: bool,
+}
+
+// ============================================================================
+// User & Call Requests / Responses
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CheckUsersRequest {
+    pub phones: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CheckUserResult {
+    pub jid: String,
+    pub lid: Option<String>,
+    pub pn_jid: Option<String>,
+    pub is_registered: bool,
+    pub is_business: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UserInfoRequest {
+    pub jids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserInfoItem {
+    pub jid: String,
+    pub pn_jid: Option<String>,
+    pub lid: Option<String>,
+    pub status: Option<String>,
+    pub picture_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AvatarResponse {
+    pub jid: String,
+    pub found: bool,
+    pub id: Option<String>,
+    pub url: Option<String>,
+    pub direct_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BlockUserRequest {
+    pub jid: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BlocklistResponse {
+    pub jids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RejectCallRequest {
+    pub call_id: String,
+    pub from_jid: String,
+    #[serde(default)]
+    pub call_creator_jid: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn awapi_event_matches_golden_fixtures() {
+        let msg_raw = include_str!("../../tests/fixtures/awapi_event_message.json");
+        let msg_ev: AwapiEvent = serde_json::from_str(msg_raw).unwrap();
+        assert_eq!(msg_ev.event_type(), "message");
+        assert_eq!(msg_ev.chat_jid(), Some("79991234567@s.whatsapp.net"));
+
+        let roundtrip: serde_json::Value = serde_json::to_value(&msg_ev).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(msg_raw).unwrap();
+        assert_eq!(roundtrip, expected);
+
+        let status_raw = include_str!("../../tests/fixtures/awapi_event_session_status.json");
+        let status_ev: AwapiEvent = serde_json::from_str(status_raw).unwrap();
+        assert_eq!(status_ev.event_type(), "session_status");
+        let status_rt: serde_json::Value = serde_json::to_value(&status_ev).unwrap();
+        let status_exp: serde_json::Value = serde_json::from_str(status_raw).unwrap();
+        assert_eq!(status_rt, status_exp);
+    }
 }
