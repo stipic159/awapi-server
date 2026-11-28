@@ -5,8 +5,9 @@ use axum::extract::State;
 use axum::http::StatusCode;
 
 use crate::api::dto::{
-    OkResponse, PairCodeRequest, PairCodeResponse, QrResponse, S3ConfigResponse, S3TestResponse,
-    UpdateProxyRequest, UpdateS3ConfigRequest, UpdateWebhookRequest, WebhookConfigResponse,
+    AccountCappingResponse, AccountTimelockResponse, OkResponse, PairCodeRequest, PairCodeResponse,
+    QrResponse, S3ConfigResponse, S3TestResponse, UpdateProxyRequest, UpdateS3ConfigRequest,
+    UpdateWebhookRequest, WebhookConfigResponse,
 };
 use crate::auth::SessionAuth;
 use crate::engine::SessionRuntimeStatus;
@@ -396,6 +397,52 @@ pub async fn update_settings(
         .await?;
     state.manager.update_slot_record(updated.clone()).await;
     Ok(Json(updated.settings))
+}
+
+#[utoipa::path(
+    get,
+    path = "/session/capping",
+    responses((status = 200, description = "New-chat message capping quota info", body = AccountCappingResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_capping(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<AccountCappingResponse>, ApiError> {
+    auth.require_scope(Scope::SessionRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let info = client
+        .mex()
+        .fetch_new_chat_message_capping_info()
+        .await
+        .map_err(|e| ApiError::Internal(format!("fetch_new_chat_message_capping_info failed: {e}")))?;
+    let raw = serde_json::json!({
+        "raw": format!("{info:?}"),
+    });
+    Ok(Json(AccountCappingResponse { raw }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/session/timelock",
+    responses((status = 200, description = "Account reachout timelock state", body = AccountTimelockResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_timelock(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<AccountTimelockResponse>, ApiError> {
+    auth.require_scope(Scope::SessionRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let info = client
+        .mex()
+        .fetch_reachout_timelock()
+        .await
+        .map_err(|e| ApiError::Internal(format!("fetch_reachout_timelock failed: {e}")))?;
+    let raw = serde_json::json!({
+        "raw": format!("{info:?}"),
+    });
+    Ok(Json(AccountTimelockResponse { raw }))
 }
 
 fn s3_to_response(cfg: Option<S3Config>) -> S3ConfigResponse {

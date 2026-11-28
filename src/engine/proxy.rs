@@ -169,26 +169,41 @@ impl StreamDialer for ProxyStreamDialer {
     }
 }
 
+/// Builds a memory-tuned `UreqHttpClient` (16 KiB buffers, bounded idle pool).
+pub fn build_http_client(proxy_url: Option<&str>) -> Result<UreqHttpClient, ApiError> {
+    let mut builder = ureq::config::Config::builder()
+        .input_buffer_size(16 * 1024)
+        .output_buffer_size(16 * 1024)
+        .max_idle_connections(3)
+        .max_idle_connections_per_host(2);
+
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let ureq_proxy = ureq::Proxy::new(raw_proxy)
+            .map_err(|e| ApiError::BadRequest(format!("invalid ureq proxy '{raw_proxy}': {e}")))?;
+        builder = builder.proxy(Some(ureq_proxy));
+    }
+
+    let agent: ureq::Agent = builder.build().into();
+    Ok(UreqHttpClient::with_agent(agent))
+}
+
+/// Builds the WebSocket transport factory, routing through `proxy_url` if set.
+pub fn build_transport(
+    proxy_url: Option<&str>,
+) -> Result<TokioWebSocketTransportFactory, ApiError> {
+    let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(TokioWebSocketTransportFactory::new());
+    };
+
+    let dialer = ProxyStreamDialer::parse(raw_proxy)?;
+    Ok(TokioWebSocketTransportFactory::new().with_dialer(dialer))
+}
+
 /// Builds the WebSocket transport factory and `UreqHttpClient`, routing both through `proxy_url` if set.
 pub fn build_transport_and_http(
     proxy_url: Option<&str>,
 ) -> Result<(TokioWebSocketTransportFactory, UreqHttpClient), ApiError> {
-    let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((TokioWebSocketTransportFactory::new(), UreqHttpClient::new()));
-    };
-
-    let dialer = ProxyStreamDialer::parse(raw_proxy)?;
-    let transport = TokioWebSocketTransportFactory::new().with_dialer(dialer);
-
-    let ureq_proxy = ureq::Proxy::new(raw_proxy)
-        .map_err(|e| ApiError::BadRequest(format!("invalid ureq proxy '{raw_proxy}': {e}")))?;
-    let agent: ureq::Agent = ureq::config::Config::builder()
-        .proxy(Some(ureq_proxy))
-        .build()
-        .into();
-    let http = UreqHttpClient::with_agent(agent);
-
-    Ok((transport, http))
+    Ok((build_transport(proxy_url)?, build_http_client(proxy_url)?))
 }
 
 /// Performs a lightweight TCP reachability check against the proxy host:port.

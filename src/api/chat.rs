@@ -1,17 +1,20 @@
 ﻿use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use chrono::Utc;
-use whatsapp_rust::ChatActivity;
+use whatsapp_rust::features::{ClearChatOptions, EventCreationParams};
+use whatsapp_rust::protobuf::Message as ProtoMessage;
 use whatsapp_rust::send::RevokeType;
 use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::{EditRequest, MessageId, MessageRef, PinDuration, SendRequest};
+use whatsapp_rust::{ChatActivity, EditRequest, MessageId, MessageRef, PinDuration, SendRequest};
 
 use crate::api::dto::{
-    ChatPresenceKind, DeleteMessageRequest, EditMessageRequest, MarkPlayedRequest,
-    MarkReadRequest, MessageSentResponse, MuteChatRequest, OkResponse, PinChatRequest,
-    PinMessageRequest, PollVoteRequest, PresenceRequest, SendCarouselRequest, SendContactRequest,
+    ArchiveChatRequest, ChatPresenceKind, ClearChatRequest, DeleteMessageRequest,
+    EditMessageRequest, ForwardMessageRequest, ListChatsQuery, ListMessagesQuery,
+    MarkPlayedRequest, MarkReadRequest, MessageSentResponse, MuteChatRequest, NewMessageIdResponse,
+    OkResponse, PinChatRequest, PinMessageRequest, PollVoteRequest, PresenceRequest,
+    SendCarouselRequest, SendContactRequest, SendEventRequest, SendListRequest,
     SendLocationRequest, SendPollRequest, SendReactionRequest, SendTemplateButtonDto,
     SendTemplateRequest, SendTextRequest, StarMessageRequest, UnreadChatRequest,
 };
@@ -19,7 +22,7 @@ use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::Scope;
+use crate::store::{CachedChatRecord, CachedMessageRecord, Scope};
 
 async fn check_rate_limit(state: &AppState, auth: &SessionAuth) -> Result<(), ApiError> {
     state
@@ -95,6 +98,7 @@ pub async fn send_text(
 }
 
 
+
 #[utoipa::path(
     post,
     path = "/chat/react",
@@ -140,6 +144,7 @@ pub async fn react(
         timestamp: Utc::now(),
     }))
 }
+
 
 #[utoipa::path(
     post,
@@ -188,6 +193,7 @@ pub async fn edit(
         timestamp: Utc::now(),
     }))
 }
+
 
 #[utoipa::path(
     post,
@@ -240,6 +246,7 @@ pub async fn delete(
         timestamp: Utc::now(),
     }))
 }
+
 
 #[utoipa::path(
     post,
@@ -422,6 +429,7 @@ pub async fn poll_vote(
     }))
 }
 
+
 #[utoipa::path(
     post,
     path = "/chat/send/location",
@@ -470,6 +478,7 @@ pub async fn send_location(
     }))
 }
 
+
 #[utoipa::path(
     post,
     path = "/chat/send/contact",
@@ -515,6 +524,7 @@ pub async fn send_contact(
         timestamp: Utc::now(),
     }))
 }
+
 
 #[utoipa::path(
     post,
@@ -608,6 +618,7 @@ pub async fn pin_message(
         timestamp: Utc::now(),
     }))
 }
+
 
 #[utoipa::path(
     post,
@@ -875,6 +886,7 @@ pub async fn send_template(
     }))
 }
 
+
 #[utoipa::path(
     post,
     path = "/chat/send/carousel",
@@ -971,4 +983,401 @@ pub async fn send_carousel(
         chat_jid: chat_str,
         timestamp: Utc::now(),
     }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/chat/forward",
+    request_body = ForwardMessageRequest,
+    responses((status = 200, description = "Message forwarded to target chat", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn forward_message(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ForwardMessageRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let from_jid = parse_target_jid(&req.from_chat_jid)?;
+    let to_jid = parse_target_jid(&req.to_chat_jid)?;
+    let to_str = to_jid.to_string();
+    auth.require_jid_access(&from_jid.to_string())?;
+    auth.require_jid_access(&to_str)?;
+
+    let mut orig = state
+        .manager
+        .get_cached_quote_message(&auth.token.session_id, &req.message_id)
+        .await?;
+    if orig.is_none()
+        && let Some(cached) = state
+            .read_cache
+            .get_message(&auth.token.session_id, &from_jid.to_string(), &req.message_id)
+            .await?
+        && let Some(raw) = cached.raw_proto
+    {
+        let mut slice = raw.as_slice();
+        orig = <wa::Message as ProtoMessage>::decode(&mut slice).ok();
+    }
+    let orig = orig.ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "message '{}' not found in quote/message cache (enable store_message_history for persistent forward)",
+            req.message_id
+        ))
+    })?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .forward_message(to_jid, &orig)
+        .await
+        .map_err(|e| ApiError::Internal(format!("forward_message failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse {
+        message_id: res.message_id.to_string(),
+        chat_jid: to_str,
+        timestamp: Utc::now(),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/chat/archive",
+    request_body = ArchiveChatRequest,
+    responses((status = 200, description = "Chat archived or unarchived", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn archive_chat(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ArchiveChatRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesModify)?;
+    let chat_jid = parse_target_jid(&req.chat_jid)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    if req.archive {
+        client
+            .chat_actions()
+            .archive_chat(&chat_jid, None)
+            .await
+            .map_err(|e| ApiError::Internal(format!("archive_chat failed: {e}")))?;
+    } else {
+        client
+            .chat_actions()
+            .unarchive_chat(&chat_jid, None)
+            .await
+            .map_err(|e| ApiError::Internal(format!("unarchive_chat failed: {e}")))?;
+    }
+    let _ = state
+        .read_cache
+        .set_chat_flags(
+            &auth.token.session_id,
+            &chat_str,
+            Some(req.archive),
+            None,
+            None,
+            None,
+        )
+        .await;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/chat/clear",
+    request_body = ClearChatRequest,
+    responses((status = 200, description = "Chat messages cleared", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn clear_chat(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClearChatRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesModify)?;
+    let chat_jid = parse_target_jid(&req.chat_jid)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let opts = ClearChatOptions::default();
+    let _ = (req.keep_starred, req.delete_media);
+    client
+        .chat_actions()
+        .clear_chat_with_options(&chat_jid, opts, None)
+        .await
+        .map_err(|e| ApiError::Internal(format!("clear_chat failed: {e}")))?;
+    let _ = state
+        .read_cache
+        .clear_cached_chat_messages(&auth.token.session_id, &chat_str)
+        .await;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/chat/{jid}",
+    params(("jid" = String, Path, description = "Chat JID")),
+    responses((status = 200, description = "Chat deleted", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn delete_chat(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesModify)?;
+    let chat_jid = parse_target_jid(&jid)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .chat_actions()
+        .delete_chat(&chat_jid, false, None)
+        .await
+        .map_err(|e| ApiError::Internal(format!("delete_chat failed: {e}")))?;
+    let _ = state
+        .read_cache
+        .delete_cached_chat(&auth.token.session_id, &chat_str)
+        .await;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/chat/send/list",
+    request_body = SendListRequest,
+    responses((status = 200, description = "Interactive list message sent", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn send_list(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SendListRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+
+    let sections = req
+        .sections
+        .into_iter()
+        .map(|s| {
+            let mut sec = wa::message::list_message::Section::default();
+            sec.title = Some(s.title);
+            sec.rows = s
+                .rows
+                .into_iter()
+                .map(|r| {
+                    let mut row = wa::message::list_message::Row::default();
+                    row.row_id = Some(r.id);
+                    row.title = Some(r.title);
+                    row.description = r.description;
+                    row
+                })
+                .collect();
+            sec
+        })
+        .collect();
+
+    let mut list = wa::message::ListMessage::default();
+    list.title = req.title;
+    list.description = Some(req.body);
+    list.footer_text = req.footer;
+    list.button_text = Some(req.button_text);
+    list.list_type = Some(wa::message::list_message::ListType::SINGLE_SELECT.into());
+    list.sections = sections;
+
+    let mut msg = wa::Message::default();
+    msg.list_message = Some(list).into();
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .send(SendRequest::new(&chat_jid, msg))
+        .await
+        .map_err(|e| ApiError::Internal(format!("send_list failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse {
+        message_id: res.message_id.to_string(),
+        chat_jid: chat_str,
+        timestamp: Utc::now(),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/chat/send/event",
+    request_body = SendEventRequest,
+    responses((status = 200, description = "Calendar event message sent", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn send_event(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SendEventRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+
+    let location = req.location_name.map(|name| {
+        let mut loc = wa::message::LocationMessage::default();
+        loc.name = Some(name);
+        loc
+    });
+    let params = EventCreationParams::builder()
+        .name(req.name)
+        .maybe_description(req.description)
+        .start_time(req.start_time)
+        .maybe_end_time(req.end_time)
+        .maybe_join_link(req.join_link)
+        .maybe_location(location)
+        .extra_guests_allowed(req.extra_guests_allowed)
+        .build();
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .events()
+        .create(chat_jid, params)
+        .await
+        .map_err(|e| ApiError::Internal(format!("send_event failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse {
+        message_id: res.send_result().message_id.to_string(),
+        chat_jid: chat_str,
+        timestamp: Utc::now(),
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/chat/new-message-id",
+    responses((status = 200, description = "Generate a new WhatsApp message ID", body = NewMessageIdResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn new_message_id(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<NewMessageIdResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let id = client.generate_message_id();
+    Ok(Json(NewMessageIdResponse {
+        message_id: id.to_string(),
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/chat/list",
+    params(ListChatsQuery),
+    responses((status = 200, description = "List cached chats (requires store_message_history)", body = [CachedChatRecord])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_chats(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListChatsQuery>,
+) -> Result<Json<Vec<CachedChatRecord>>, ApiError> {
+    auth.require_scope(Scope::MessagesRead)?;
+    let chats = state
+        .read_cache
+        .list_chats(
+            &auth.token.session_id,
+            q.limit.unwrap_or(50),
+            q.offset.unwrap_or(0),
+        )
+        .await?;
+    let filtered = chats
+        .into_iter()
+        .filter(|c| auth.token.allows_jid(&c.chat_jid))
+        .collect();
+    Ok(Json(filtered))
+}
+
+#[utoipa::path(
+    get,
+    path = "/chat/{jid}/messages",
+    params(("jid" = String, Path, description = "Chat JID"), ListMessagesQuery),
+    responses((status = 200, description = "List cached messages in chat", body = [CachedMessageRecord])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_chat_messages(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Query(q): Query<ListMessagesQuery>,
+) -> Result<Json<Vec<CachedMessageRecord>>, ApiError> {
+    auth.require_scope(Scope::MessagesRead)?;
+    let chat_jid = parse_target_jid(&jid)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let msgs = state
+        .read_cache
+        .list_messages(
+            &auth.token.session_id,
+            &chat_str,
+            q.limit.unwrap_or(50),
+            q.before,
+        )
+        .await?;
+    Ok(Json(msgs))
+}
+
+#[utoipa::path(
+    get,
+    path = "/chat/{jid}/messages/{message_id}",
+    params(
+        ("jid" = String, Path, description = "Chat JID"),
+        ("message_id" = String, Path, description = "Message ID")
+    ),
+    responses((status = 200, description = "Get cached message by ID", body = CachedMessageRecord)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_chat_message(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path((jid, message_id)): Path<(String, String)>,
+) -> Result<Json<CachedMessageRecord>, ApiError> {
+    auth.require_scope(Scope::MessagesRead)?;
+    let chat_jid = parse_target_jid(&jid)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let msg = state
+        .read_cache
+        .get_message(&auth.token.session_id, &chat_str, &message_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("message '{message_id}' not found")))?;
+    Ok(Json(msg))
 }

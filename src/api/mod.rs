@@ -1,11 +1,14 @@
 pub mod admin;
 pub mod call;
+pub mod channel;
 pub mod chat;
 pub mod dto;
 pub mod group;
 pub mod labels;
 pub mod media;
+pub mod profile;
 pub mod session;
+pub mod status;
 pub mod user;
 pub mod ws;
 
@@ -75,6 +78,8 @@ impl Modify for SecurityAddon {
         session::test_s3_config,
         session::get_settings,
         session::update_settings,
+        session::get_capping,
+        session::get_timelock,
         chat::send_text,
         chat::react,
         chat::edit,
@@ -93,6 +98,16 @@ impl Modify for SecurityAddon {
         chat::unread_chat,
         chat::send_template,
         chat::send_carousel,
+        chat::forward_message,
+        chat::archive_chat,
+        chat::clear_chat,
+        chat::delete_chat,
+        chat::send_list,
+        chat::send_event,
+        chat::new_message_id,
+        chat::list_chats,
+        chat::list_chat_messages,
+        chat::get_chat_message,
         media::send_media,
         media::download_media,
         group::create_group,
@@ -110,6 +125,13 @@ impl Modify for SecurityAddon {
         group::get_request_participants,
         group::update_request_participants,
         group::set_group_join_approval_mode,
+        group::join_group,
+        group::group_join_info,
+        group::leave_group,
+        group::set_group_description,
+        group::revoke_group_invite_link,
+        group::set_group_member_label,
+        group::set_group_share_history_mode,
         user::check_users,
         user::user_info,
         user::get_avatar,
@@ -122,9 +144,40 @@ impl Modify for SecurityAddon {
         user::block_user,
         user::unblock_user,
         user::blocklist,
+        user::list_lids,
+        user::get_pn_by_lid,
+        user::get_lid_by_pn,
+        user::list_presence,
+        user::get_presence,
+        profile::get_own_profile,
+        profile::set_profile_name,
+        profile::set_profile_status,
+        profile::set_profile_picture,
+        profile::delete_profile_picture,
+        status::send_text_status,
+        status::send_image_status,
+        status::send_video_status,
+        status::revoke_status,
+        channel::list_channels,
+        channel::create_channel,
+        channel::get_channel,
+        channel::delete_channel,
+        channel::follow_channel,
+        channel::unfollow_channel,
+        channel::mute_channel,
+        channel::get_channel_messages,
+        channel::send_channel_text,
+        channel::react_channel,
+        channel::send_channel_poll,
+        channel::vote_channel_poll,
+        channel::edit_channel_message,
+        channel::delete_channel_message,
         labels::edit_label,
         labels::label_chat,
         labels::label_message,
+        labels::list_labels,
+        labels::list_chat_labels,
+        labels::list_chats_by_label,
         call::reject_call,
     ),
     modifiers(&SecurityAddon),
@@ -287,6 +340,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/session/settings",
             get(session::get_settings).patch(session::update_settings),
         )
+        .route("/session/capping", get(session::get_capping))
+        .route("/session/timelock", get(session::get_timelock))
         .route("/chat/send/text", post(chat::send_text))
         .route("/chat/react", post(chat::react))
         .route("/chat/edit", post(chat::edit))
@@ -305,15 +360,41 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/chat/unread", post(chat::unread_chat))
         .route("/chat/send/template", post(chat::send_template))
         .route("/chat/send/carousel", post(chat::send_carousel))
+        .route("/chat/forward", post(chat::forward_message))
+        .route("/chat/archive", post(chat::archive_chat))
+        .route("/chat/clear", post(chat::clear_chat))
+        .route("/chat/{jid}", delete(chat::delete_chat))
+        .route("/chat/send/list", post(chat::send_list))
+        .route("/chat/send/event", post(chat::send_event))
+        .route("/chat/new-message-id", get(chat::new_message_id))
+        .route("/chat/list", get(chat::list_chats))
+        .route("/chat/{jid}/messages", get(chat::list_chat_messages))
+        .route(
+            "/chat/{jid}/messages/{message_id}",
+            get(chat::get_chat_message),
+        )
         .route("/media/send", post(media::send_media))
         .route("/media/download", post(media::download_media))
         .route("/group/create", post(group::create_group))
         .route("/group/list", get(group::list_groups))
+        .route("/group/join", post(group::join_group))
+        .route("/group/join-info", get(group::group_join_info))
         .route("/group/{jid}", get(group::get_group))
         .route("/group/{jid}/invitelink", get(group::invite_link))
+        .route(
+            "/group/{jid}/invitelink/revoke",
+            post(group::revoke_group_invite_link),
+        )
         .route("/group/{jid}/participants", post(group::update_participants))
         .route("/group/{jid}/settings", patch(group::update_settings))
         .route("/group/{jid}/name", post(group::set_group_name))
+        .route("/group/{jid}/description", post(group::set_group_description))
+        .route("/group/{jid}/leave", post(group::leave_group))
+        .route("/group/{jid}/member-label", post(group::set_group_member_label))
+        .route(
+            "/group/{jid}/share-history-mode",
+            post(group::set_group_share_history_mode),
+        )
         .route("/group/{jid}/photo", post(group::set_group_photo))
         .route("/group/{jid}/photo/remove", post(group::remove_group_photo))
         .route("/group/{jid}/locked", post(group::set_group_locked))
@@ -343,14 +424,61 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(user::get_privacy).post(user::set_privacy),
         )
         .route("/user/presence/subscribe", post(user::presence_subscribe))
+        .route("/user/presence", get(user::list_presence))
+        .route("/user/presence/{jid}", get(user::get_presence))
         .route("/user/business-profile", post(user::business_profile))
         .route("/user/contacts", get(user::list_contacts))
         .route("/user/block", post(user::block_user))
         .route("/user/unblock", post(user::unblock_user))
         .route("/user/blocklist", get(user::blocklist))
+        .route("/user/lids", get(user::list_lids))
+        .route("/user/lids/pn/{phone}", get(user::get_lid_by_pn))
+        .route("/user/lids/{lid}", get(user::get_pn_by_lid))
+        .route("/user/profile/me", get(profile::get_own_profile))
+        .route("/user/profile/name", put(profile::set_profile_name))
+        .route("/user/profile/status", put(profile::set_profile_status))
+        .route(
+            "/user/profile/picture",
+            put(profile::set_profile_picture).delete(profile::delete_profile_picture),
+        )
+        .route("/status/text", post(status::send_text_status))
+        .route("/status/image", post(status::send_image_status))
+        .route("/status/video", post(status::send_video_status))
+        .route("/status/revoke", post(status::revoke_status))
+        .route("/channel/list", get(channel::list_channels))
+        .route("/channel/create", post(channel::create_channel))
+        .route(
+            "/channel/{jid}",
+            get(channel::get_channel).delete(channel::delete_channel),
+        )
+        .route("/channel/{jid}/follow", post(channel::follow_channel))
+        .route("/channel/{jid}/unfollow", post(channel::unfollow_channel))
+        .route("/channel/{jid}/mute", post(channel::mute_channel))
+        .route(
+            "/channel/{jid}/messages",
+            get(channel::get_channel_messages),
+        )
+        .route(
+            "/channel/{jid}/send/text",
+            post(channel::send_channel_text),
+        )
+        .route("/channel/{jid}/react", post(channel::react_channel))
+        .route("/channel/{jid}/poll", post(channel::send_channel_poll))
+        .route(
+            "/channel/{jid}/poll/vote",
+            post(channel::vote_channel_poll),
+        )
+        .route("/channel/{jid}/edit", post(channel::edit_channel_message))
+        .route(
+            "/channel/{jid}/delete",
+            post(channel::delete_channel_message),
+        )
+        .route("/labels", get(labels::list_labels))
         .route("/labels/edit", post(labels::edit_label))
         .route("/labels/chat", post(labels::label_chat))
         .route("/labels/message", post(labels::label_message))
+        .route("/labels/chats/{jid}", get(labels::list_chat_labels))
+        .route("/labels/{label_id}/chats", get(labels::list_chats_by_label))
         .route("/call/reject", post(call::reject_call))
         .route("/ws", get(ws::ws_handler))
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
@@ -387,6 +515,8 @@ mod tests {
             default_proxy: None,
             cors_origins: Vec::new(),
             allow_private_urls: false,
+            session_storage: crate::config::SessionStorageMode::Unified,
+            snapshot_flush_ms: 1000,
         };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -407,7 +537,8 @@ mod tests {
             config,
             sessions: store.clone(),
             tokens: store.clone(),
-            proxies: store,
+            proxies: store.clone(),
+            read_cache: store,
             manager,
             webhook,
             http,
@@ -472,6 +603,54 @@ mod tests {
         assert!(paths.contains_key("/call/reject"));
         assert!(paths.contains_key("/admin/proxy-pool"));
         assert!(paths.contains_key("/session/pair"));
+        assert!(paths.contains_key("/session/capping"));
+        assert!(paths.contains_key("/session/timelock"));
+        assert!(paths.contains_key("/chat/forward"));
+        assert!(paths.contains_key("/chat/archive"));
+        assert!(paths.contains_key("/chat/clear"));
+        assert!(paths.contains_key("/chat/{jid}"));
+        assert!(paths.contains_key("/chat/send/list"));
+        assert!(paths.contains_key("/chat/send/event"));
+        assert!(paths.contains_key("/chat/new-message-id"));
+        assert!(paths.contains_key("/chat/list"));
+        assert!(paths.contains_key("/chat/{jid}/messages"));
+        assert!(paths.contains_key("/chat/{jid}/messages/{message_id}"));
+        assert!(paths.contains_key("/group/join"));
+        assert!(paths.contains_key("/group/join-info"));
+        assert!(paths.contains_key("/group/{jid}/leave"));
+        assert!(paths.contains_key("/group/{jid}/description"));
+        assert!(paths.contains_key("/group/{jid}/invitelink/revoke"));
+        assert!(paths.contains_key("/group/{jid}/member-label"));
+        assert!(paths.contains_key("/group/{jid}/share-history-mode"));
+        assert!(paths.contains_key("/user/lids"));
+        assert!(paths.contains_key("/user/lids/{lid}"));
+        assert!(paths.contains_key("/user/lids/pn/{phone}"));
+        assert!(paths.contains_key("/user/presence"));
+        assert!(paths.contains_key("/user/presence/{jid}"));
+        assert!(paths.contains_key("/user/profile/me"));
+        assert!(paths.contains_key("/user/profile/name"));
+        assert!(paths.contains_key("/user/profile/status"));
+        assert!(paths.contains_key("/user/profile/picture"));
+        assert!(paths.contains_key("/status/text"));
+        assert!(paths.contains_key("/status/image"));
+        assert!(paths.contains_key("/status/video"));
+        assert!(paths.contains_key("/status/revoke"));
+        assert!(paths.contains_key("/channel/list"));
+        assert!(paths.contains_key("/channel/create"));
+        assert!(paths.contains_key("/channel/{jid}"));
+        assert!(paths.contains_key("/channel/{jid}/follow"));
+        assert!(paths.contains_key("/channel/{jid}/unfollow"));
+        assert!(paths.contains_key("/channel/{jid}/mute"));
+        assert!(paths.contains_key("/channel/{jid}/messages"));
+        assert!(paths.contains_key("/channel/{jid}/send/text"));
+        assert!(paths.contains_key("/channel/{jid}/react"));
+        assert!(paths.contains_key("/channel/{jid}/poll"));
+        assert!(paths.contains_key("/channel/{jid}/poll/vote"));
+        assert!(paths.contains_key("/channel/{jid}/edit"));
+        assert!(paths.contains_key("/channel/{jid}/delete"));
+        assert!(paths.contains_key("/labels"));
+        assert!(paths.contains_key("/labels/chats/{jid}"));
+        assert!(paths.contains_key("/labels/{label_id}/chats"));
     }
 
     #[tokio::test]

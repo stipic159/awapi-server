@@ -4,17 +4,20 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use base64::Engine;
 use serde::Deserialize;
+use whatsapp_rust::features::MemberShareHistoryMode;
 use whatsapp_rust::{
     GroupCreateOptions, GroupDescription, GroupMetadata, GroupParticipantOptions, GroupSubject,
     Jid, MemberAddMode, MembershipApprovalMode, PreviousDescription,
 };
 
 use crate::api::dto::{
-    CreateGroupRequest, GroupInfoResponse, GroupInviteLinkResponse, GroupOverviewDto,
-    GroupParticipantAction, GroupParticipantDto, GroupParticipantsRequest, GroupSettingsRequest,
-    MembershipRequestItem, OkResponse, SetGroupEphemeralRequest, SetGroupJoinApprovalRequest,
-    SetGroupLockedRequest, SetGroupMemberAddModeRequest, SetGroupPhotoRequest,
-    UpdateGroupNameRequest, UpdateMembershipRequestsRequest,
+    CreateGroupRequest, GroupInfoResponse, GroupInviteLinkResponse, GroupJoinInfoQuery,
+    GroupOverviewDto, GroupParticipantAction, GroupParticipantDto, GroupParticipantsRequest,
+    GroupSettingsRequest, JoinGroupRequest, MembershipRequestItem, OkResponse,
+    SetGroupDescriptionRequest, SetGroupEphemeralRequest, SetGroupJoinApprovalRequest,
+    SetGroupLockedRequest, SetGroupMemberAddModeRequest, SetGroupMemberLabelRequest,
+    SetGroupPhotoRequest, SetGroupShareHistoryModeRequest, UpdateGroupNameRequest,
+    UpdateMembershipRequestsRequest,
 };
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
@@ -580,6 +583,191 @@ pub async fn set_group_join_approval_mode(
         .set_membership_approval(jid, mode)
         .await
         .map_err(|e| ApiError::Internal(format!("set_membership_approval failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/join",
+    request_body = JoinGroupRequest,
+    responses((status = 200, description = "Joined group via invite code", body = serde_json::Value)),
+    security(("session_bearer" = []))
+)]
+pub async fn join_group(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<JoinGroupRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    auth.require_scope(Scope::GroupsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_groups_manage,
+            "allow_groups_manage",
+        )
+        .await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .groups()
+        .join_with_invite_code(req.invite_code.trim())
+        .await
+        .map_err(|e| ApiError::Internal(format!("join_with_invite_code failed: {e}")))?;
+    Ok(Json(serde_json::json!({ "joined": format!("{res:?}") })))
+}
+
+#[utoipa::path(
+    get,
+    path = "/group/join-info",
+    params(GroupJoinInfoQuery),
+    responses((status = 200, description = "Group metadata for an invite code", body = GroupInfoResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn group_join_info(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GroupJoinInfoQuery>,
+) -> Result<Json<GroupInfoResponse>, ApiError> {
+    auth.require_scope(Scope::GroupsRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let meta = client
+        .groups()
+        .get_invite_info(q.invite_code.trim())
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_invite_info failed: {e}")))?;
+    Ok(Json(map_group_metadata(meta)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/leave",
+    params(("jid" = String, Path, description = "Group JID")),
+    responses((status = 200, description = "Left group", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn leave_group(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .leave(jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("leave group failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/description",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupDescriptionRequest,
+    responses((status = 200, description = "Group description updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_description(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupDescriptionRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let desc = req
+        .description
+        .map(GroupDescription::new)
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(format!("invalid description: {e}")))?;
+    client
+        .groups()
+        .set_description(&jid, desc, PreviousDescription::Absent)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_description failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/invitelink/revoke",
+    params(("jid" = String, Path, description = "Group JID")),
+    responses((status = 200, description = "Group invite link revoked and regenerated", body = GroupInviteLinkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn revoke_group_invite_link(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<GroupInviteLinkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let link = client
+        .groups()
+        .get_invite_link(&jid, true)
+        .await
+        .map_err(|e| ApiError::Internal(format!("revoke invite link failed: {e}")))?;
+    Ok(Json(GroupInviteLinkResponse {
+        jid: jid.to_string(),
+        invite_link: link,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/member-label",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupMemberLabelRequest,
+    responses((status = 200, description = "Own member label in group updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_member_label(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupMemberLabelRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .update_member_label(&jid, &req.label)
+        .await
+        .map_err(|e| ApiError::Internal(format!("update_member_label failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/share-history-mode",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupShareHistoryModeRequest,
+    responses((status = 200, description = "Group member share history mode updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_share_history_mode(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupShareHistoryModeRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "all" | "all_member_share" => MemberShareHistoryMode::AllMemberShare,
+        "admins" | "admin_only" | "admin_share" => MemberShareHistoryMode::AdminShare,
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid mode '{other}', expected 'all' or 'admins'"
+            )));
+        }
+    };
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_member_share_history_mode(&jid, mode)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_member_share_history_mode failed: {e}")))?;
     Ok(Json(OkResponse { ok: true }))
 }
 

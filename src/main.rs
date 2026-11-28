@@ -43,18 +43,24 @@ async fn main() -> anyhow::Result<()> {
     ));
     let rate_limiter = Arc::new(RateLimiter::new());
 
-    let manager = Arc::new(SessionManager::new(
-        config.clone(),
-        control_store.clone(),
-        webhook.clone(),
-    ));
+    let manager = Arc::new(
+        SessionManager::new_with_wa_store(
+            config.clone(),
+            control_store.clone(),
+            Some(control_store.clone()),
+            webhook.clone(),
+        )
+        .with_read_cache(control_store.clone()),
+    );
+    manager.start_snapshot_flusher();
     manager.restore_sessions().await?;
 
     let state = Arc::new(AppState {
         config: config.clone(),
         sessions: control_store.clone(),
         tokens: control_store.clone(),
-        proxies: control_store,
+        proxies: control_store.clone(),
+        read_cache: control_store,
         manager: manager.clone(),
         webhook,
         http,

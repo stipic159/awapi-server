@@ -49,8 +49,18 @@ pub enum Scope {
     ContactsManage,
     #[serde(rename = "calls:manage")]
     CallsManage,
+    #[serde(rename = "labels:read")]
+    LabelsRead,
     #[serde(rename = "labels:manage")]
     LabelsManage,
+    #[serde(rename = "channels:read")]
+    ChannelsRead,
+    #[serde(rename = "channels:manage")]
+    ChannelsManage,
+    #[serde(rename = "status:send")]
+    StatusSend,
+    #[serde(rename = "profile:manage")]
+    ProfileManage,
 }
 
 impl Scope {
@@ -143,6 +153,9 @@ pub struct SessionSettings {
     /// Automatically reject incoming call offers.
     #[serde(default = "default_false")]
     pub auto_reject_calls: bool,
+    /// Persist incoming/outgoing messages, chat metadata, and labels in `awapi.db` for read APIs.
+    #[serde(default = "default_false")]
+    pub store_message_history: bool,
 }
 
 impl Default for SessionSettings {
@@ -164,6 +177,7 @@ impl Default for SessionSettings {
             auto_connect: true,
             always_online: true,
             auto_reject_calls: false,
+            store_message_history: false,
         }
     }
 }
@@ -187,6 +201,7 @@ pub struct SessionSettingsPatch {
     pub auto_connect: Option<bool>,
     pub always_online: Option<bool>,
     pub auto_reject_calls: Option<bool>,
+    pub store_message_history: Option<bool>,
 }
 
 impl SessionSettingsPatch {
@@ -239,6 +254,9 @@ impl SessionSettingsPatch {
         }
         if let Some(v) = self.auto_reject_calls {
             target.auto_reject_calls = v;
+        }
+        if let Some(v) = self.store_message_history {
+            target.store_message_history = v;
         }
     }
 }
@@ -445,4 +463,141 @@ pub trait TokenStore: Send + Sync {
     async fn list_tokens(&self, session_id: &str) -> Result<Vec<SessionTokenRecord>, StoreError>;
     async fn revoke_token(&self, session_id: &str, token_id: &str) -> Result<(), StoreError>;
     async fn touch_token_last_used(&self, token_id: &str) -> Result<(), StoreError>;
+}
+
+/// Storage-agnostic repository for serialized WhatsApp session state blobs
+/// (single-file persistence for all sessions).
+#[async_trait]
+pub trait WaSessionStateStore: Send + Sync {
+    async fn load_wa_state(&self, session_id: &str) -> Result<Option<(u32, Vec<u8>)>, StoreError>;
+    async fn save_wa_state(
+        &self,
+        session_id: &str,
+        format_version: u32,
+        payload: &[u8],
+    ) -> Result<(), StoreError>;
+    async fn save_wa_states_batch(
+        &self,
+        items: Vec<(String, u32, Vec<u8>)>,
+    ) -> Result<(), StoreError>;
+    async fn delete_wa_state(&self, session_id: &str) -> Result<(), StoreError>;
+}
+
+/// Cached chat summary persisted in `awapi.db` for read APIs (`GET /chat/list`, `GET /chat/overview`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CachedChatRecord {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub name: Option<String>,
+    pub last_message_id: Option<String>,
+    pub last_message_preview: Option<String>,
+    pub last_message_ts: Option<i64>,
+    pub unread_count: i64,
+    pub archived: bool,
+    pub pinned: bool,
+    pub muted_until: Option<i64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Cached message persisted in `awapi.db` for `GET /chat/{jid}/messages` and `POST /chat/forward`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CachedMessageRecord {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub message_id: String,
+    pub sender_jid: Option<String>,
+    pub from_me: bool,
+    pub timestamp: i64,
+    pub kind: String,
+    pub text: Option<String>,
+    pub payload_json: String,
+    #[serde(skip_serializing, skip_deserializing)]
+    pub raw_proto: Option<Vec<u8>>,
+}
+
+/// Cached WhatsApp Business label persisted in `awapi.db`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CachedLabelRecord {
+    pub session_id: String,
+    pub label_id: String,
+    pub name: String,
+    pub color: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Storage-agnostic local read-cache for chats, messages, and labels.
+#[async_trait]
+pub trait ReadCacheStore: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_chat_activity(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+        name: Option<&str>,
+        last_message_id: Option<&str>,
+        last_message_preview: Option<&str>,
+        last_message_ts: Option<i64>,
+        unread_delta: i64,
+    ) -> Result<(), StoreError>;
+    async fn set_chat_flags(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+        archived: Option<bool>,
+        pinned: Option<bool>,
+        muted_until: Option<Option<i64>>,
+        unread_count: Option<i64>,
+    ) -> Result<(), StoreError>;
+    async fn list_chats(
+        &self,
+        session_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<CachedChatRecord>, StoreError>;
+    async fn delete_cached_chat(&self, session_id: &str, chat_jid: &str) -> Result<(), StoreError>;
+    async fn clear_cached_chat_messages(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+    ) -> Result<(), StoreError>;
+    async fn upsert_message(&self, msg: CachedMessageRecord) -> Result<(), StoreError>;
+    async fn list_messages(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+        limit: usize,
+        before_ts: Option<i64>,
+    ) -> Result<Vec<CachedMessageRecord>, StoreError>;
+    async fn get_message(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+        message_id: &str,
+    ) -> Result<Option<CachedMessageRecord>, StoreError>;
+    async fn upsert_label(
+        &self,
+        session_id: &str,
+        label_id: &str,
+        name: &str,
+        color: i32,
+    ) -> Result<(), StoreError>;
+    async fn delete_cached_label(&self, session_id: &str, label_id: &str) -> Result<(), StoreError>;
+    async fn list_labels(&self, session_id: &str) -> Result<Vec<CachedLabelRecord>, StoreError>;
+    async fn set_chat_label(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+        label_id: &str,
+        add: bool,
+    ) -> Result<(), StoreError>;
+    async fn list_chat_labels(
+        &self,
+        session_id: &str,
+        chat_jid: &str,
+    ) -> Result<Vec<CachedLabelRecord>, StoreError>;
+    async fn list_chats_by_label(
+        &self,
+        session_id: &str,
+        label_id: &str,
+    ) -> Result<Vec<String>, StoreError>;
 }

@@ -4,7 +4,7 @@ Multi-session WhatsApp API gateway in Rust powered by [`whatsapp-rust`](../../wh
 
 ## Features (Planned & In-Progress)
 
-- **Multi-Session Engine:** Run many isolated WhatsApp accounts in one process, with automatic reconnect on restart.
+- **Multi-Session Engine:** Run many isolated WhatsApp accounts in one process with low per-session RAM overhead (in-memory hot state + unified single-file persistence in `awapi.db`, with automatic migration from legacy `wa.db`).
 - **Two-Level Auth & Scoped Tokens:**
   - `AWAPI_ADMIN_TOKEN` for `/admin/*` session and token management.
   - Multiple **Scoped API Tokens** per session (`session:*`, `messages:*`, `media:*`, `groups:*`, `contacts:*`, `calls:manage`, `*`) with optional `allowed_jids`, `denied_jids`, `rate_limit_per_min`, `expires_at`, and instant revocation.
@@ -41,7 +41,7 @@ copy .env.example .env
 docker compose up --build -d
 ```
 
-Data (control-plane `awapi.db` and per-session `wa.db` / media) is persisted in `./data` (or the named volume configured in `docker-compose.yml`).
+Data (unified `awapi.db` containing control-plane state and `wa_session_state` snapshots, or legacy per-session `wa.db`) is persisted in `./data` (or the named volume configured in `docker-compose.yml`).
 
 ## Environment Variables
 
@@ -49,7 +49,9 @@ Data (control-plane `awapi.db` and per-session `wa.db` / media) is persisted in 
 | --- | --- | --- |
 | `AWAPI_ADDR` | `0.0.0.0:8080` | HTTP/WS bind address |
 | `AWAPI_ADMIN_TOKEN` | *(required)* | Bearer/header token for `/admin/*` endpoints |
-| `AWAPI_DATA_DIR` | `./data` | Directory for `awapi.db` and `sessions/<id>/wa.db` |
+| `AWAPI_DATA_DIR` | `./data` | Directory for unified `awapi.db` (and legacy `sessions/<id>/wa.db`) |
+| `AWAPI_SESSION_STORAGE` | `unified` | Session storage mode: `unified` (RAM + single-file `awapi.db`), `memory` (ephemeral RAM), or `sqlite` (legacy per-session DB) |
+| `AWAPI_SNAPSHOT_FLUSH_MS` | `1000` | Debounce interval in ms for flushing dirty session snapshots in `unified` mode |
 | `AWAPI_LOG_LEVEL` | `info,awapi_server=debug` | `RUST_LOG` filter string |
 | `AWAPI_MAX_MEDIA_BYTES` | `52428800` | Max media upload/download size in bytes (50 MiB) |
 | `AWAPI_WS_BUFFER` | `512` | Per-session broadcast channel capacity for WS events |

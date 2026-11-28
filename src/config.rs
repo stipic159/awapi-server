@@ -3,6 +3,27 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
+/// Backend storage strategy for WhatsApp session cryptographic & protocol state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStorageMode {
+    /// Hot in-memory state per session + unified single-file snapshot persistence (default).
+    Unified,
+    /// Pure in-memory state (zero disk I/O, ephemeral across restarts).
+    Memory,
+    /// Legacy per-session SQLite database (`sessions/<id>/wa.db`).
+    Sqlite,
+}
+
+impl SessionStorageMode {
+    fn from_env_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "memory" | "in_memory" | "ram" => Self::Memory,
+            "sqlite" | "legacy" => Self::Sqlite,
+            _ => Self::Unified,
+        }
+    }
+}
+
 /// Runtime configuration loaded from environment variables (and `.env` if present).
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -16,6 +37,8 @@ pub struct AppConfig {
     pub default_proxy: Option<String>,
     pub cors_origins: Vec<String>,
     pub allow_private_urls: bool,
+    pub session_storage: SessionStorageMode,
+    pub snapshot_flush_ms: u64,
 }
 
 impl AppConfig {
@@ -82,6 +105,17 @@ impl AppConfig {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
+        let session_storage = std::env::var("AWAPI_SESSION_STORAGE")
+            .ok()
+            .map(|v| SessionStorageMode::from_env_str(&v))
+            .unwrap_or(SessionStorageMode::Unified);
+
+        let snapshot_flush_ms = std::env::var("AWAPI_SNAPSHOT_FLUSH_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1000);
+
         Ok(Self {
             addr,
             admin_token,
@@ -93,6 +127,8 @@ impl AppConfig {
             default_proxy,
             cors_origins,
             allow_private_urls,
+            session_storage,
+            snapshot_flush_ms,
         })
     }
 

@@ -4,15 +4,16 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use utoipa::IntoParams;
+use wacore::client::context::SendContextResolver;
 use whatsapp_rust::features::{ProfilePictureRequest, ProfilePictureTarget};
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureType;
 use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
 
 use crate::api::dto::{
     AvatarResponse, BlockUserRequest, BlocklistResponse, BusinessProfileRequest,
-    BusinessProfileResponse, CheckUserResult, CheckUsersRequest, ContactItemDto, OkResponse,
-    SetUserPrivacyRequest, UserInfoItem, UserInfoRequest, UserPresenceSubscribeRequest,
-    UserPrivacyItemDto, UserPrivacyResponse,
+    BusinessProfileResponse, CheckUserResult, CheckUsersRequest, ContactItemDto, LidMappingDto,
+    OkResponse, PresenceEntryDto, SetUserPrivacyRequest, UserInfoItem, UserInfoRequest,
+    UserPresenceSubscribeRequest, UserPrivacyItemDto, UserPrivacyResponse,
 };
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
@@ -469,6 +470,141 @@ pub async fn list_contacts(
         .collect();
 
     Ok(Json(contacts))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/lids",
+    responses((status = 200, description = "All known LID to phone number mappings", body = [LidMappingDto])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_lids(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<LidMappingDto>>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let mappings = client
+        .persistence_manager()
+        .backend()
+        .get_all_lid_mappings()
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_all_lid_mappings failed: {e}")))?;
+    Ok(Json(
+        mappings
+            .into_iter()
+            .map(|m| LidMappingDto {
+                lid: m.lid,
+                phone_number: m.phone_number,
+            })
+            .collect(),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/lids/{lid}",
+    params(("lid" = String, Path, description = "LID user or JID")),
+    responses((status = 200, description = "Phone number for LID", body = LidMappingDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_pn_by_lid(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(lid): Path<String>,
+) -> Result<Json<LidMappingDto>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let lid_user = lid.split('@').next().unwrap_or(&lid).to_string();
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let pn = client
+        .persistence_manager()
+        .backend()
+        .get_all_lid_mappings()
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_all_lid_mappings failed: {e}")))?
+        .into_iter()
+        .find(|m| m.lid == lid_user)
+        .map(|m| m.phone_number)
+        .ok_or_else(|| ApiError::NotFound(format!("no phone mapping for lid '{lid_user}'")))?;
+    Ok(Json(LidMappingDto {
+        lid: lid_user,
+        phone_number: pn,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/lids/pn/{phone}",
+    params(("phone" = String, Path, description = "Phone number")),
+    responses((status = 200, description = "LID for phone number", body = LidMappingDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_lid_by_pn(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(phone): Path<String>,
+) -> Result<Json<LidMappingDto>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let pn_user = phone
+        .split('@')
+        .next()
+        .unwrap_or(&phone)
+        .trim_start_matches('+')
+        .to_string();
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let lid = client
+        .get_lid_for_phone(&pn_user)
+        .await
+        .ok_or_else(|| ApiError::NotFound(format!("no lid mapping for phone '{pn_user}'")))?;
+    Ok(Json(LidMappingDto {
+        lid: lid.to_string(),
+        phone_number: pn_user,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/presence",
+    responses((status = 200, description = "Cached presence updates for subscribed contacts", body = [PresenceEntryDto])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_presence(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<PresenceEntryDto>>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let list = state.manager.list_presence(&auth.token.session_id).await?;
+    Ok(Json(list))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/presence/{jid}",
+    params(("jid" = String, Path, description = "User JID or phone")),
+    responses((status = 200, description = "Cached presence for user (auto-subscribes if missing)", body = PresenceEntryDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_presence(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<PresenceEntryDto>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let parsed = parse_target_jid(&jid)?;
+    let jid_str = parsed.to_string();
+    auth.require_jid_access(&jid_str)?;
+    if let Some(entry) = state
+        .manager
+        .get_presence(&auth.token.session_id, &jid_str)
+        .await?
+    {
+        return Ok(Json(entry));
+    }
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let _ = client.presence().subscribe(parsed).await;
+    Err(ApiError::NotFound(format!(
+        "presence not cached yet for '{jid_str}'; subscribed for future updates"
+    )))
 }
 
 fn parse_privacy_category(raw: &str) -> Result<PrivacyCategory, ApiError> {

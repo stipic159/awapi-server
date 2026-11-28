@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use uuid::Uuid;
 use whatsapp_rust::MessageId;
 
@@ -12,7 +12,7 @@ use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::Scope;
+use crate::store::{CachedLabelRecord, Scope};
 
 #[utoipa::path(
     post,
@@ -41,12 +41,20 @@ pub async fn edit_label(
             .delete_label(&label_id)
             .await
             .map_err(|e| ApiError::Internal(format!("delete_label failed: {e}")))?;
+        let _ = state
+            .read_cache
+            .delete_cached_label(&auth.token.session_id, &label_id)
+            .await;
     } else {
         client
             .labels()
             .create_label(&label_id, &req.name, color)
             .await
             .map_err(|e| ApiError::Internal(format!("create_label failed: {e}")))?;
+        let _ = state
+            .read_cache
+            .upsert_label(&auth.token.session_id, &label_id, &req.name, color)
+            .await;
     }
 
     Ok(Json(LabelItemResponse {
@@ -86,6 +94,15 @@ pub async fn label_chat(
             .await
             .map_err(|e| ApiError::Internal(format!("remove_chat_label failed: {e}")))?;
     }
+    let _ = state
+        .read_cache
+        .set_chat_label(
+            &auth.token.session_id,
+            &chat_jid.to_string(),
+            &req.label_id,
+            req.add,
+        )
+        .await;
 
     Ok(Json(OkResponse { ok: true }))
 }
@@ -124,4 +141,62 @@ pub async fn label_message(
     }
 
     Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/labels",
+    responses((status = 200, description = "List cached WhatsApp Business labels", body = [CachedLabelRecord])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_labels(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<CachedLabelRecord>>, ApiError> {
+    auth.require_scope(Scope::LabelsRead)?;
+    let labels = state.read_cache.list_labels(&auth.token.session_id).await?;
+    Ok(Json(labels))
+}
+
+#[utoipa::path(
+    get,
+    path = "/labels/chats/{jid}",
+    params(("jid" = String, Path, description = "Chat JID")),
+    responses((status = 200, description = "Labels attached to chat", body = [CachedLabelRecord])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_chat_labels(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<Vec<CachedLabelRecord>>, ApiError> {
+    auth.require_scope(Scope::LabelsRead)?;
+    let chat_jid = parse_target_jid(&jid)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let labels = state
+        .read_cache
+        .list_chat_labels(&auth.token.session_id, &chat_str)
+        .await?;
+    Ok(Json(labels))
+}
+
+#[utoipa::path(
+    get,
+    path = "/labels/{label_id}/chats",
+    params(("label_id" = String, Path, description = "Label ID")),
+    responses((status = 200, description = "Chat JIDs with this label", body = [String])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_chats_by_label(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(label_id): Path<String>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    auth.require_scope(Scope::LabelsRead)?;
+    let chats = state
+        .read_cache
+        .list_chats_by_label(&auth.token.session_id, &label_id)
+        .await?;
+    Ok(Json(chats))
 }

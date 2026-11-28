@@ -886,6 +886,307 @@ pub struct S3TestResponse {
     pub message: String,
 }
 
+// ============================================================================
+// Profile DTOs
+// ============================================================================
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OwnProfileResponse {
+    pub session_id: String,
+    pub phone_jid: Option<String>,
+    pub push_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetProfileNameRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetProfileStatusRequest {
+    pub text: Option<String>,
+    pub emoji: Option<String>,
+    /// Optional expiry in seconds (omit or 0 for never).
+    pub expires_in_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetProfilePictureRequest {
+    pub base64: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SetProfilePictureResponse {
+    pub picture_id: String,
+}
+
+// ============================================================================
+// Status (Stories) DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusPrivacyDto {
+    #[default]
+    Contacts,
+    AllowList,
+    DenyList,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendTextStatusRequest {
+    pub text: String,
+    /// Background color as ARGB u32 (default dark teal `0xFF004D40`).
+    pub background_argb: Option<u32>,
+    /// Font index 0..=5 (default 0).
+    pub font: Option<i32>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub privacy: StatusPrivacyDto,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendMediaStatusRequest {
+    pub base64: Option<String>,
+    pub url: Option<String>,
+    pub caption: Option<String>,
+    pub duration_seconds: Option<u32>,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub privacy: StatusPrivacyDto,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RevokeStatusRequest {
+    pub message_id: String,
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    #[serde(default)]
+    pub privacy: StatusPrivacyDto,
+}
+
+// ============================================================================
+// Channels (Newsletters) DTOs
+// ============================================================================
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChannelMetadataDto {
+    pub jid: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub subscriber_count: u64,
+    pub verified: bool,
+    pub state: String,
+    pub picture_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub invite_code: Option<String>,
+    pub role: Option<String>,
+    pub creation_time: Option<u64>,
+    pub muted: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateChannelRequest {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MuteChannelRequest {
+    pub muted: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ChannelMessagesQuery {
+    pub count: Option<u32>,
+    pub before: Option<u64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChannelMessageDto {
+    pub message_id: Option<String>,
+    pub server_id: u64,
+    pub timestamp: u64,
+    pub message_type: String,
+    pub is_sender: bool,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChannelReactRequest {
+    pub server_id: u64,
+    /// Emoji to react with, or empty string to remove reaction.
+    pub reaction: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChannelSendPollRequest {
+    pub name: String,
+    pub options: Vec<String>,
+    #[serde(default = "default_selectable_count")]
+    pub selectable_count: u32,
+}
+
+fn default_selectable_count() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChannelPollVoteRequest {
+    pub server_id: u64,
+    /// SHA-256 hex digests (32 bytes = 64 hex chars) of selected poll option names.
+    pub option_hashes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChannelEditMessageRequest {
+    pub message_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChannelDeleteMessageRequest {
+    pub message_id: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChannelSendTextRequest {
+    pub text: String,
+}
+
+// ============================================================================
+// Extended Chat / Group / User / Session DTOs
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ForwardMessageRequest {
+    pub from_chat_jid: String,
+    pub message_id: String,
+    pub to_chat_jid: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ArchiveChatRequest {
+    pub chat_jid: String,
+    #[serde(default = "default_true_flag")]
+    pub archive: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ClearChatRequest {
+    pub chat_jid: String,
+    #[serde(default)]
+    pub keep_starred: bool,
+    #[serde(default)]
+    pub delete_media: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ListRowDto {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ListSectionDto {
+    pub title: String,
+    pub rows: Vec<ListRowDto>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendListRequest {
+    pub to: String,
+    pub title: Option<String>,
+    pub body: String,
+    pub footer: Option<String>,
+    pub button_text: String,
+    pub sections: Vec<ListSectionDto>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendEventRequest {
+    pub to: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub start_time: i64,
+    pub end_time: Option<i64>,
+    pub location_name: Option<String>,
+    pub join_link: Option<String>,
+    #[serde(default)]
+    pub extra_guests_allowed: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NewMessageIdResponse {
+    pub message_id: String,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ListChatsQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ListMessagesQuery {
+    pub limit: Option<usize>,
+    pub before: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct JoinGroupRequest {
+    pub invite_code: String,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct GroupJoinInfoQuery {
+    pub invite_code: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupDescriptionRequest {
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupMemberLabelRequest {
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupShareHistoryModeRequest {
+    /// One of `"all"` or `"admins"`.
+    pub mode: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LidMappingDto {
+    pub lid: String,
+    pub phone_number: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PresenceEntryDto {
+    pub jid: String,
+    pub unavailable: bool,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountCappingResponse {
+    pub raw: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountTimelockResponse {
+    pub raw: serde_json::Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

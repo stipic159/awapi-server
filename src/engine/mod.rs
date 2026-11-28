@@ -5,13 +5,14 @@ pub mod net;
 pub mod proxy;
 pub mod ratelimit;
 pub mod s3;
+pub mod session_backend;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, broadcast};
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -25,14 +26,20 @@ use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::client::Client;
 use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::protobuf::Message as ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Jid, NodeBuilder};
 use whatsapp_rust_sqlite_storage::SqliteStore;
+use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
-use crate::api::dto::AwapiEvent;
-use crate::config::AppConfig;
+use crate::api::dto::{AwapiEvent, PresenceEntryDto};
+use crate::config::{AppConfig, SessionStorageMode};
+use crate::engine::session_backend::AwapiSessionBackend;
 use crate::error::ApiError;
-use crate::store::{SessionRecord, SessionSettings, SessionStore};
+use crate::store::{
+    CachedMessageRecord, ReadCacheStore, SessionRecord, SessionSettings, SessionStore,
+    WaSessionStateStore,
+};
 use crate::webhook::WebhookDispatcher;
 
 /// Lifecycle state of a WhatsApp session engine instance.
@@ -114,30 +121,134 @@ struct SessionSlot {
     pair_code: Option<String>,
     offline_sync_completed: bool,
     runtime: Option<ActiveRuntime>,
+    backend: Option<Arc<AwapiSessionBackend>>,
     events_tx: broadcast::Sender<AwapiEvent>,
-    quote_cache: QuoteCache,
+    quote_cache: Option<QuoteCache>,
+    presence_cache: HashMap<String, PresenceEntryDto>,
 }
 
 /// Coordinates all live `whatsapp-rust` bot instances across configured sessions.
 pub struct SessionManager {
     config: AppConfig,
     store: Arc<dyn SessionStore>,
+    wa_state_store: Option<Arc<dyn WaSessionStateStore>>,
+    read_cache: Option<Arc<dyn ReadCacheStore>>,
     webhook: Arc<WebhookDispatcher>,
+    flush_notify: Arc<Notify>,
+    http_clients: RwLock<HashMap<Option<String>, UreqHttpClient>>,
     slots: RwLock<HashMap<String, Arc<RwLock<SessionSlot>>>>,
 }
 
 impl SessionManager {
+    #[allow(dead_code)]
     pub fn new(
         config: AppConfig,
         store: Arc<dyn SessionStore>,
         webhook: Arc<WebhookDispatcher>,
     ) -> Self {
+        Self::new_with_wa_store(config, store, None, webhook)
+    }
+
+    pub fn new_with_wa_store(
+        config: AppConfig,
+        store: Arc<dyn SessionStore>,
+        wa_state_store: Option<Arc<dyn WaSessionStateStore>>,
+        webhook: Arc<WebhookDispatcher>,
+    ) -> Self {
         Self {
             config,
             store,
+            wa_state_store,
+            read_cache: None,
             webhook,
+            flush_notify: Arc::new(Notify::new()),
+            http_clients: RwLock::new(HashMap::new()),
             slots: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_read_cache(mut self, read_cache: Arc<dyn ReadCacheStore>) -> Self {
+        self.read_cache = Some(read_cache);
+        self
+    }
+
+    /// Starts the background debounced snapshot flusher for `SessionStorageMode::Unified`.
+    pub fn start_snapshot_flusher(self: &Arc<Self>) {
+        if self.config.session_storage != SessionStorageMode::Unified
+            || self.wa_state_store.is_none()
+        {
+            return;
+        }
+        let manager = Arc::clone(self);
+        let debounce = std::time::Duration::from_millis(self.config.snapshot_flush_ms);
+        tokio::spawn(async move {
+            loop {
+                manager.flush_notify.notified().await;
+                tokio::time::sleep(debounce).await;
+                if let Err(err) = manager.flush_dirty_snapshots().await {
+                    warn!(error = %err, "background wa_session_state flush failed");
+                }
+            }
+        });
+    }
+
+    /// Persists all dirty in-memory session backends in a single batch transaction.
+    pub async fn flush_dirty_snapshots(&self) -> anyhow::Result<()> {
+        let Some(wa_store) = &self.wa_state_store else {
+            return Ok(());
+        };
+        let slots: Vec<Arc<RwLock<SessionSlot>>> =
+            self.slots.read().await.values().cloned().collect();
+        let mut batch = Vec::new();
+        for slot in slots {
+            let backend = slot.read().await.backend.clone();
+            if let Some(backend) = backend
+                && let Some((ver, payload)) = backend.take_snapshot_if_dirty().await?
+            {
+                batch.push((backend.session_id().to_string(), ver, payload));
+            }
+        }
+        if !batch.is_empty() {
+            wa_store.save_wa_states_batch(batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Immediately persists a single session's snapshot if dirty.
+    pub async fn flush_session(&self, session_id: &str) {
+        let Some(wa_store) = &self.wa_state_store else {
+            return;
+        };
+        let backend = match self.slots.read().await.get(session_id).cloned() {
+            Some(slot) => slot.read().await.backend.clone(),
+            None => None,
+        };
+        if let Some(backend) = backend {
+            match backend.take_snapshot_if_dirty().await {
+                Ok(Some((ver, payload))) => {
+                    if let Err(err) = wa_store.save_wa_state(session_id, ver, &payload).await {
+                        warn!(session_id = %session_id, error = %err, "failed to flush wa_session_state");
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(session_id = %session_id, error = %err, "failed to serialize wa_session_state");
+                }
+            }
+        }
+    }
+
+    async fn shared_http_client(&self, proxy_url: Option<&str>) -> Result<UreqHttpClient, ApiError> {
+        let key = proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(client) = self.http_clients.read().await.get(&key).cloned() {
+            return Ok(client);
+        }
+        let client = proxy::build_http_client(key.as_deref())?;
+        self.http_clients.write().await.insert(key, client.clone());
+        Ok(client)
     }
 
     /// Loads persisted sessions from storage and schedules non-blocking `auto_connect` tasks.
@@ -186,8 +297,10 @@ impl SessionManager {
             pair_code: None,
             offline_sync_completed: false,
             runtime: None,
+            backend: None,
             events_tx,
-            quote_cache: QuoteCache::default(),
+            quote_cache: None,
+            presence_cache: HashMap::new(),
         }));
         self.slots.write().await.insert(id, slot);
     }
@@ -204,6 +317,11 @@ impl SessionManager {
                 .await;
             }
         }
+        if let Some(wa_store) = &self.wa_state_store
+            && let Err(err) = wa_store.delete_wa_state(session_id).await
+        {
+            warn!(session_id = %session_id, error = %err, "failed to delete wa_session_state");
+        }
     }
 
     /// Gracefully shuts down all active session runtimes (used on server shutdown).
@@ -214,6 +332,7 @@ impl SessionManager {
         for slot in slots {
             let mut guard = slot.write().await;
             guard.state = SessionState::Disconnected;
+            guard.quote_cache = None;
             if let Some(rt) = guard.runtime.take() {
                 runtimes.push(rt);
             }
@@ -226,6 +345,9 @@ impl SessionManager {
             .await;
         });
         futures::future::join_all(futs).await;
+        if let Err(err) = self.flush_dirty_snapshots().await {
+            warn!(error = %err, "failed to flush wa_session_state on shutdown");
+        }
     }
 
     /// Returns a snapshot of session counts by state for metrics/readiness.
@@ -321,34 +443,50 @@ impl SessionManager {
             (proxy, guard.record.settings.clone())
         };
 
-        let (transport_factory, http_client) =
-            proxy::build_transport_and_http(proxy_url.as_deref())?;
-
-        let session_dir = self.config.session_dir(session_id);
-        tokio::fs::create_dir_all(&session_dir)
-            .await
-            .map_err(|e| ApiError::Internal(format!("create session dir failed: {e}")))?;
-
-        let wa_db_path = self.config.session_wa_db_path(session_id);
-        let backend = SqliteStore::open(&wa_db_path.to_string_lossy())
-            .await
-            .map_err(|e| ApiError::Internal(format!("open whatsapp sqlite store failed: {e}")))?;
+        let transport_factory = proxy::build_transport(proxy_url.as_deref())?;
+        let http_client = self.shared_http_client(proxy_url.as_deref()).await?;
 
         let slot_for_events = slot.clone();
         let store_for_events = self.store.clone();
+        let read_cache_for_events = self.read_cache.clone();
         let webhook_for_events = self.webhook.clone();
         let hmac_secret = self.config.media_hmac_secret.clone();
         let sid = session_id.to_string();
 
-        let mut builder = Bot::builder()
-            .with_backend(backend)
-            .with_transport_factory(transport_factory)
-            .with_http_client(http_client)
-            .with_presence_policy(if settings.always_online {
-                PresencePolicy::Automatic
-            } else {
-                PresencePolicy::Manual
-            });
+        let mut custom_backend_opt: Option<Arc<AwapiSessionBackend>> = None;
+        let mut builder = match self.config.session_storage {
+            SessionStorageMode::Unified => {
+                let backend = self.load_or_init_unified_backend(session_id).await?;
+                custom_backend_opt = Some(backend.clone());
+                Bot::builder().with_backend_arc(backend)
+            }
+            SessionStorageMode::Memory => {
+                let backend = Arc::new(AwapiSessionBackend::new_empty(session_id, None));
+                custom_backend_opt = Some(backend.clone());
+                Bot::builder().with_backend_arc(backend)
+            }
+            SessionStorageMode::Sqlite => {
+                let session_dir = self.config.session_dir(session_id);
+                tokio::fs::create_dir_all(&session_dir)
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("create session dir failed: {e}")))?;
+
+                let wa_db_path = self.config.session_wa_db_path(session_id);
+                let backend = SqliteStore::open(&wa_db_path.to_string_lossy())
+                    .await
+                    .map_err(|e| {
+                        ApiError::Internal(format!("open whatsapp sqlite store failed: {e}"))
+                    })?;
+                Bot::builder().with_backend(backend)
+            }
+        }
+        .with_transport_factory(transport_factory)
+        .with_http_client(http_client)
+        .with_presence_policy(if settings.always_online {
+            PresencePolicy::Automatic
+        } else {
+            PresencePolicy::Manual
+        });
         if !settings.sync_history {
             builder = builder.skip_history_sync();
         }
@@ -356,6 +494,7 @@ impl SessionManager {
             .on_event(move |event, client| {
                 let slot = slot_for_events.clone();
                 let store = store_for_events.clone();
+                let read_cache = read_cache_for_events.clone();
                 let webhook = webhook_for_events.clone();
                 let hmac_secret = hmac_secret.clone();
                 let session_id = sid.clone();
@@ -364,6 +503,7 @@ impl SessionManager {
                         &session_id,
                         &slot,
                         &store,
+                        read_cache.as_ref(),
                         &webhook,
                         &hmac_secret,
                         &client,
@@ -379,6 +519,7 @@ impl SessionManager {
         let handle = bot.spawn();
         let mut guard = slot.write().await;
         guard.runtime = Some(ActiveRuntime { handle });
+        guard.backend = custom_backend_opt;
 
         info!(session_id = %session_id, "whatsapp session engine started");
 
@@ -400,6 +541,7 @@ impl SessionManager {
             guard.state = SessionState::Disconnected;
             guard.qr_code = None;
             guard.pair_code = None;
+            guard.quote_cache = None;
             guard.runtime.take()
         };
 
@@ -407,6 +549,7 @@ impl SessionManager {
             let _ = rt.handle.shutdown().await;
             info!(session_id = %session_id, "whatsapp session disconnected");
         }
+        self.flush_session(session_id).await;
         Ok(())
     }
 
@@ -430,12 +573,14 @@ impl SessionManager {
             guard.state = SessionState::LoggedOut;
             guard.qr_code = None;
             guard.pair_code = None;
+            guard.quote_cache = None;
             guard.record.phone_jid = None;
             guard.runtime.take()
         };
         if let Some(rt) = runtime {
             let _ = rt.handle.shutdown().await;
         }
+        self.flush_session(session_id).await;
         Ok(())
     }
 
@@ -479,7 +624,14 @@ impl SessionManager {
         fallback_text: Option<&str>,
     ) -> Result<wa::ContextInfo, ApiError> {
         let slot = self.get_or_load_slot(session_id).await?;
-        if let Some(cached) = slot.read().await.quote_cache.get(reply_to_id).cloned() {
+        if let Some(cached) = slot
+            .read()
+            .await
+            .quote_cache
+            .as_ref()
+            .and_then(|c| c.get(reply_to_id))
+            .cloned()
+        {
             return Ok(build_quote_context_with_info(
                 reply_to_id,
                 &cached.sender_jid,
@@ -496,6 +648,97 @@ impl SessionManager {
             .unwrap_or_else(|| target_chat_jid.to_string());
         let quoted_msg = wa::Message::text(fallback_text.unwrap_or_default());
         Ok(build_raw_quote_context(reply_to_id, participant, &quoted_msg))
+    }
+
+    pub async fn get_cached_quote_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<wa::Message>, ApiError> {
+        let slot = self.get_or_load_slot(session_id).await?;
+        let guard = slot.read().await;
+        Ok(guard
+            .quote_cache
+            .as_ref()
+            .and_then(|c| c.get(message_id))
+            .map(|q| q.message.clone()))
+    }
+
+    pub async fn list_presence(&self, session_id: &str) -> Result<Vec<PresenceEntryDto>, ApiError> {
+        let slot = self.get_or_load_slot(session_id).await?;
+        let guard = slot.read().await;
+        Ok(guard
+            .presence_cache
+            .values()
+            .map(|p| PresenceEntryDto {
+                jid: p.jid.clone(),
+                unavailable: p.unavailable,
+                last_seen: p.last_seen,
+                updated_at: p.updated_at,
+            })
+            .collect())
+    }
+
+    pub async fn get_presence(
+        &self,
+        session_id: &str,
+        jid: &str,
+    ) -> Result<Option<PresenceEntryDto>, ApiError> {
+        let slot = self.get_or_load_slot(session_id).await?;
+        let guard = slot.read().await;
+        Ok(guard.presence_cache.get(jid).map(|p| PresenceEntryDto {
+            jid: p.jid.clone(),
+            unavailable: p.unavailable,
+            last_seen: p.last_seen,
+            updated_at: p.updated_at,
+        }))
+    }
+
+    async fn load_or_init_unified_backend(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<AwapiSessionBackend>, ApiError> {
+        let notify = Some(self.flush_notify.clone());
+        if let Some(wa_store) = &self.wa_state_store
+            && let Some((ver, payload)) = wa_store.load_wa_state(session_id).await?
+        {
+            let backend = AwapiSessionBackend::from_snapshot(session_id, ver, &payload, notify)
+                .map_err(|e| ApiError::Internal(format!("decode wa_session_state failed: {e}")))?;
+            return Ok(Arc::new(backend));
+        }
+
+        // One-time migration from legacy per-session wa.db if present.
+        let wa_db_path = self.config.session_wa_db_path(session_id);
+        if tokio::fs::try_exists(&wa_db_path).await.unwrap_or(false) {
+            match SqliteStore::open(&wa_db_path.to_string_lossy()).await {
+                Ok(legacy) => {
+                    match AwapiSessionBackend::from_legacy_sqlite(session_id, &legacy, notify.clone())
+                        .await
+                    {
+                        Ok(backend) => {
+                            let backend = Arc::new(backend);
+                            if let Some(wa_store) = &self.wa_state_store
+                                && let Ok((ver, payload)) = backend.export_snapshot().await
+                            {
+                                let _ = wa_store.save_wa_state(session_id, ver, &payload).await;
+                            }
+                            let migrated = wa_db_path.with_extension("db.migrated");
+                            let _ = tokio::fs::rename(&wa_db_path, &migrated).await;
+                            info!(session_id = %session_id, "migrated legacy wa.db into unified wa_session_state");
+                            return Ok(backend);
+                        }
+                        Err(err) => {
+                            warn!(session_id = %session_id, error = %err, "legacy wa.db migration failed, starting fresh");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(session_id = %session_id, error = %err, "failed to open legacy wa.db for migration");
+                }
+            }
+        }
+
+        Ok(Arc::new(AwapiSessionBackend::new_empty(session_id, notify)))
     }
 
     async fn get_or_load_slot(&self, session_id: &str) -> Result<Arc<RwLock<SessionSlot>>, ApiError> {
@@ -521,6 +764,7 @@ async fn handle_whatsapp_event(
     session_id: &str,
     slot: &Arc<RwLock<SessionSlot>>,
     store: &Arc<dyn SessionStore>,
+    read_cache: Option<&Arc<dyn ReadCacheStore>>,
     webhook: &Arc<WebhookDispatcher>,
     hmac_secret: &str,
     client: &Client,
@@ -635,8 +879,9 @@ async fn handle_whatsapp_event(
                 .collect();
             if !inbound_quotes.is_empty() {
                 let mut guard = slot.write().await;
+                let cache = guard.quote_cache.get_or_insert_with(QuoteCache::default);
                 for (id, quote) in inbound_quotes {
-                    guard.quote_cache.insert(id, quote);
+                    cache.insert(id, quote);
                 }
             }
             let (record, offline_done) = {
@@ -674,6 +919,101 @@ async fn handle_whatsapp_event(
                 other,
             )
             .await;
+
+            if let Event::Presence(p) = other {
+                let jid_str = p.from.to_string();
+                let unavailable = matches!(
+                    p.status,
+                    whatsapp_rust::wacore::types::presence::PresenceStatus::Unavailable
+                );
+                let mut guard = slot.write().await;
+                guard.presence_cache.insert(
+                    jid_str.clone(),
+                    PresenceEntryDto {
+                        jid: jid_str,
+                        unavailable,
+                        last_seen: p.last_seen.map(|ts| {
+                            chrono::DateTime::<Utc>::from_timestamp(ts.as_secs(), 0)
+                                .unwrap_or_else(Utc::now)
+                        }),
+                        updated_at: Utc::now(),
+                    },
+                );
+            }
+
+            if record.settings.store_message_history
+                && let Some(rc) = read_cache
+            {
+                for inbound in other.messages() {
+                    let unwrapped = events::unwrap_wa_message(&inbound.message);
+                    if unwrapped.reaction_message.as_option().is_some()
+                        || unwrapped.protocol_message.as_option().is_some()
+                    {
+                        continue;
+                    }
+                    let chat_jid = inbound.info.source.chat.to_string();
+                    let msg_id = inbound.info.id.to_string();
+                    let ts = inbound.info.timestamp.as_secs();
+                    let text = unwrapped.conversation.clone().or_else(|| {
+                        unwrapped
+                            .extended_text_message
+                            .as_option()
+                            .and_then(|e| e.text.clone())
+                    });
+                    let kind = if text.is_some() {
+                        "text"
+                    } else if unwrapped.image_message.as_option().is_some() {
+                        "image"
+                    } else if unwrapped.video_message.as_option().is_some() {
+                        "video"
+                    } else if unwrapped.audio_message.as_option().is_some() {
+                        "audio"
+                    } else if unwrapped.document_message.as_option().is_some() {
+                        "document"
+                    } else if unwrapped.sticker_message.as_option().is_some() {
+                        "sticker"
+                    } else {
+                        "other"
+                    };
+                    let raw_proto = Some(ProtoMessage::encode_to_vec(unwrapped));
+                    let payload_json = serde_json::json!({
+                        "message_id": msg_id,
+                        "chat_jid": chat_jid,
+                        "sender_jid": inbound.info.source.sender.to_string(),
+                        "from_me": inbound.info.source.is_from_me,
+                        "kind": kind,
+                        "text": text,
+                        "timestamp": ts,
+                    })
+                    .to_string();
+                    let _ = rc
+                        .upsert_message(CachedMessageRecord {
+                            session_id: session_id.to_string(),
+                            chat_jid: chat_jid.clone(),
+                            message_id: msg_id.clone(),
+                            sender_jid: Some(inbound.info.source.sender.to_string()),
+                            from_me: inbound.info.source.is_from_me,
+                            timestamp: ts,
+                            kind: kind.to_string(),
+                            text: text.clone(),
+                            payload_json,
+                            raw_proto,
+                        })
+                        .await;
+                    let unread_delta = if inbound.info.source.is_from_me { 0 } else { 1 };
+                    let _ = rc
+                        .upsert_chat_activity(
+                            session_id,
+                            &chat_jid,
+                            None,
+                            Some(&msg_id),
+                            text.as_deref(),
+                            Some(ts),
+                            unread_delta,
+                        )
+                        .await;
+                }
+            }
         }
     }
 
