@@ -11,12 +11,14 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Jid, SendRequest};
 
 use crate::api::dto::{
-    ChannelDeleteMessageRequest, ChannelEditMessageRequest, ChannelMessageDto,
+    ChannelDeleteMessageRequest, ChannelEditMessageRequest, ChannelFollowerDto,
+    ChannelFollowersQuery, ChannelInviteInfoQuery, ChannelJidBodyRequest, ChannelMessageDto,
     ChannelMessagesQuery, ChannelMetadataDto, ChannelPollVoteRequest, ChannelReactRequest,
     ChannelSendPollRequest, ChannelSendTextRequest, CreateChannelRequest, MessageSentResponse,
-    MuteChannelRequest, OkResponse,
+    MuteChannelRequest, OkResponse, SetChannelPictureRequest, UpdateChannelRequest,
 };
 use crate::auth::SessionAuth;
+use crate::engine::media::decode_base64_media;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::Scope;
@@ -66,6 +68,16 @@ fn to_channel_dto(m: NewsletterMetadata) -> ChannelMetadataDto {
     }
 }
 
+/// List all WhatsApp channels the session is currently subscribed to.
+///
+/// Requires the `channels:read` scope. Returns an array of `ChannelMetadataDto` objects.
+///
+/// # Example
+///
+/// ```http
+/// GET /channel/list
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/channel/list",
@@ -86,6 +98,22 @@ pub async fn list_channels(
     Ok(Json(list.into_iter().map(to_channel_dto).collect()))
 }
 
+/// Create a new WhatsApp channel (newsletter).
+///
+/// Requires the `channels:manage` scope. Returns the created `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/create
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "Product Updates",
+///   "description": "Release notes and announcements"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/create",
@@ -108,6 +136,17 @@ pub async fn create_channel(
     Ok(Json(to_channel_dto(meta)))
 }
 
+/// Fetch metadata for a specific WhatsApp channel.
+///
+/// Requires the `channels:read` scope and JID access for the target `@newsletter` channel.
+/// Returns a `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// GET /channel/120363012345678901@newsletter
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/channel/{jid}",
@@ -132,6 +171,17 @@ pub async fn get_channel(
     Ok(Json(to_channel_dto(meta)))
 }
 
+/// Delete an owned WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /channel/120363012345678901@newsletter
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     delete,
     path = "/channel/{jid}",
@@ -156,6 +206,17 @@ pub async fn delete_channel(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Follow (subscribe to) a WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns the channel's `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/follow
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/follow",
@@ -180,6 +241,17 @@ pub async fn follow_channel(
     Ok(Json(to_channel_dto(meta)))
 }
 
+/// Unfollow (unsubscribe from) a WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/unfollow
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/unfollow",
@@ -204,6 +276,22 @@ pub async fn unfollow_channel(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Mute or unmute notifications for a followed WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/mute
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "muted": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/mute",
@@ -230,6 +318,18 @@ pub async fn mute_channel(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Fetch recent messages from a WhatsApp channel.
+///
+/// Requires the `channels:read` scope and JID access for the target `@newsletter` channel.
+/// Supports `count` (clamped to `1..=100`, default `20`) and `before` pagination cursor query
+/// parameters. Returns an array of `ChannelMessageDto`.
+///
+/// # Example
+///
+/// ```http
+/// GET /channel/120363012345678901@newsletter/messages?count=20
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/channel/{jid}/messages",
@@ -281,6 +381,22 @@ pub async fn get_channel_messages(
     Ok(Json(out))
 }
 
+/// Post a text message to an owned or administered WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/send/text
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "text": "Hello subscribers!"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/send/text",
@@ -315,6 +431,23 @@ pub async fn send_channel_text(
     }))
 }
 
+/// Send or remove an emoji reaction on a WhatsApp channel post.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Pass an empty `reaction` string to remove the reaction. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/react
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "server_id": 1024,
+///   "reaction": "👍"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/react",
@@ -341,6 +474,24 @@ pub async fn react_channel(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Post a poll to a WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// `selectable_count` defaults to `1`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/poll
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "Preferred release day?",
+///   "options": ["Tuesday", "Thursday"],
+///   "selectable_count": 1
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/poll",
@@ -372,6 +523,24 @@ pub async fn send_channel_poll(
     }))
 }
 
+/// Vote on a poll in a WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// `option_hashes` must contain 32-byte SHA-256 hex digests (64 hex characters each).
+/// Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/poll/vote
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "server_id": 1025,
+///   "option_hashes": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/poll/vote",
@@ -407,6 +576,23 @@ pub async fn vote_channel_poll(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Edit a previously posted text message in a WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/edit
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "message_id": "3EB0C767D26A8B4A",
+///   "text": "Updated announcement text"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/edit",
@@ -435,6 +621,22 @@ pub async fn edit_channel_message(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Revoke (delete) a message from a WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /channel/120363012345678901@newsletter/delete
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "message_id": "3EB0C767D26A8B4A"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/channel/{jid}/delete",
@@ -459,4 +661,207 @@ pub async fn delete_channel_message(
         .await
         .map_err(|e| ApiError::Internal(format!("revoke_message channel failed: {e}")))?;
     Ok(Json(OkResponse { ok: true }))
+}
+
+/// Look up WhatsApp channel metadata from an invite code.
+///
+/// Requires the `channels:read` scope. Returns `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// GET /channel/invite-info?invite_code=0029VaAbCdEfGhIjKlMnOp
+/// Authorization: Bearer <session_token>
+/// ```
+#[utoipa::path(
+    get,
+    path = "/channel/invite-info",
+    params(("invite_code" = String, Query, description = "Channel invite code")),
+    responses((status = 200, description = "Channel metadata from invite code", body = ChannelMetadataDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_channel_invite_info(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ChannelInviteInfoQuery>,
+) -> Result<Json<ChannelMetadataDto>, ApiError> {
+    auth.require_scope(Scope::ChannelsRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let meta = client
+        .newsletter()
+        .get_metadata_by_invite(&q.invite_code)
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_channel_invite_info failed: {e}")))?;
+    Ok(Json(to_channel_dto(meta)))
+}
+
+/// Update the name and/or description of an owned WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns the updated `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// PATCH /channel/update
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "120363012345678901@newsletter",
+///   "name": "New Channel Name",
+///   "description": "Updated channel description"
+/// }
+/// ```
+#[utoipa::path(
+    patch,
+    path = "/channel/update",
+    request_body = UpdateChannelRequest,
+    responses((status = 200, description = "Channel updated", body = ChannelMetadataDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn update_channel(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateChannelRequest>,
+) -> Result<Json<ChannelMetadataDto>, ApiError> {
+    auth.require_scope(Scope::ChannelsManage)?;
+    let jid = parse_channel_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let meta = client
+        .newsletter()
+        .update(&jid, req.name.as_deref(), req.description.as_deref())
+        .await
+        .map_err(|e| ApiError::Internal(format!("update_channel failed: {e}")))?;
+    Ok(Json(to_channel_dto(meta)))
+}
+
+/// Set or replace the profile picture of an owned WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Expects base64-encoded JPEG bytes in `jpeg_base64`. Returns the updated `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// PUT /channel/picture
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "120363012345678901@newsletter",
+///   "jpeg_base64": "<base64_jpeg_bytes>"
+/// }
+/// ```
+#[utoipa::path(
+    put,
+    path = "/channel/picture",
+    request_body = SetChannelPictureRequest,
+    responses((status = 200, description = "Channel picture updated", body = ChannelMetadataDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_channel_picture(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetChannelPictureRequest>,
+) -> Result<Json<ChannelMetadataDto>, ApiError> {
+    auth.require_scope(Scope::ChannelsManage)?;
+    let jid = parse_channel_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let bytes = decode_base64_media(&req.jpeg_base64, state.config.max_media_bytes)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let meta = client
+        .newsletter()
+        .set_picture(&jid, &bytes)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_channel_picture failed: {e}")))?;
+    Ok(Json(to_channel_dto(meta)))
+}
+
+/// Remove the profile picture of an owned WhatsApp channel.
+///
+/// Requires the `channels:manage` scope and JID access for the target `@newsletter` channel.
+/// Returns the updated `ChannelMetadataDto`.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /channel/picture
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "120363012345678901@newsletter"
+/// }
+/// ```
+#[utoipa::path(
+    delete,
+    path = "/channel/picture",
+    request_body = ChannelJidBodyRequest,
+    responses((status = 200, description = "Channel picture removed", body = ChannelMetadataDto)),
+    security(("session_bearer" = []))
+)]
+pub async fn remove_channel_picture(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChannelJidBodyRequest>,
+) -> Result<Json<ChannelMetadataDto>, ApiError> {
+    auth.require_scope(Scope::ChannelsManage)?;
+    let jid = parse_channel_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let meta = client
+        .newsletter()
+        .remove_picture(&jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("remove_channel_picture failed: {e}")))?;
+    Ok(Json(to_channel_dto(meta)))
+}
+
+/// List followers of an owned WhatsApp channel.
+///
+/// Requires the `channels:read` scope and JID access for the target `@newsletter` channel.
+/// `count` defaults to `50`. Returns an array of `ChannelFollowerDto`.
+///
+/// # Example
+///
+/// ```http
+/// GET /channel/followers?jid=120363012345678901@newsletter&count=50
+/// Authorization: Bearer <session_token>
+/// ```
+#[utoipa::path(
+    get,
+    path = "/channel/followers",
+    params(
+        ("jid" = String, Query, description = "Channel JID"),
+        ("count" = Option<u32>, Query, description = "Max followers to return")
+    ),
+    responses((status = 200, description = "Channel followers", body = [ChannelFollowerDto])),
+    security(("session_bearer" = []))
+)]
+pub async fn get_channel_followers(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ChannelFollowersQuery>,
+) -> Result<Json<Vec<ChannelFollowerDto>>, ApiError> {
+    auth.require_scope(Scope::ChannelsRead)?;
+    let jid = parse_channel_jid(&q.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let followers = client
+        .newsletter()
+        .get_followers(&jid, q.count)
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_channel_followers failed: {e}")))?;
+    Ok(Json(
+        followers
+            .into_iter()
+            .map(|f| ChannelFollowerDto {
+                jid: f.jid.to_string(),
+                phone_jid: f.phone_jid.map(|p| p.to_string()),
+                role: format!("{:?}", f.role),
+            })
+            .collect(),
+    ))
 }

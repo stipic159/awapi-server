@@ -54,7 +54,7 @@ impl Downloadable for MediaHandlePayload {
     fn app_info(&self) -> MediaType {
         match self.kind {
             MediaKind::Image => MediaType::Image,
-            MediaKind::Video => MediaType::Video,
+            MediaKind::Video | MediaKind::Ptv | MediaKind::Gif => MediaType::Video,
             MediaKind::Audio => MediaType::Audio,
             MediaKind::Document => MediaType::Document,
             MediaKind::Sticker => MediaType::Sticker,
@@ -212,7 +212,7 @@ pub async fn upload_and_build_message(
 ) -> Result<wa::Message, ApiError> {
     let media_type = match meta.kind {
         MediaKind::Image => MediaType::Image,
-        MediaKind::Video => MediaType::Video,
+        MediaKind::Video | MediaKind::Ptv | MediaKind::Gif => MediaType::Video,
         MediaKind::Audio => MediaType::Audio,
         MediaKind::Document => MediaType::Document,
         MediaKind::Sticker => MediaType::Sticker,
@@ -220,7 +220,7 @@ pub async fn upload_and_build_message(
 
     let default_mime = match meta.kind {
         MediaKind::Image => "image/jpeg",
-        MediaKind::Video => "video/mp4",
+        MediaKind::Video | MediaKind::Ptv | MediaKind::Gif => "video/mp4",
         MediaKind::Audio => "audio/ogg; codecs=opus",
         MediaKind::Document => "application/octet-stream",
         MediaKind::Sticker => "image/webp",
@@ -259,7 +259,7 @@ pub async fn upload_and_build_message(
             inner.context_info = context_info.into();
             msg.image_message = Some(inner).into();
         }
-        MediaKind::Video => {
+        MediaKind::Video | MediaKind::Ptv | MediaKind::Gif => {
             let mut inner = wa::message::VideoMessage::default();
             inner.url = Some(upload.url);
             inner.direct_path = Some(upload.direct_path);
@@ -272,7 +272,14 @@ pub async fn upload_and_build_message(
             inner.mimetype = Some(mimetype);
             inner.caption = meta.caption.clone();
             inner.context_info = context_info.into();
-            msg.video_message = Some(inner).into();
+            if matches!(meta.kind, MediaKind::Gif) {
+                inner.gif_playback = Some(true);
+            }
+            if matches!(meta.kind, MediaKind::Ptv) {
+                msg.ptv_message = Some(inner).into();
+            } else {
+                msg.video_message = Some(inner).into();
+            }
         }
         MediaKind::Audio => {
             let mut inner = wa::message::AudioMessage::default();

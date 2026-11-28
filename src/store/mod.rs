@@ -61,6 +61,14 @@ pub enum Scope {
     StatusSend,
     #[serde(rename = "profile:manage")]
     ProfileManage,
+    #[serde(rename = "business:read")]
+    BusinessRead,
+    #[serde(rename = "business:manage")]
+    BusinessManage,
+    #[serde(rename = "community:read")]
+    CommunityRead,
+    #[serde(rename = "community:manage")]
+    CommunityManage,
 }
 
 impl Scope {
@@ -112,6 +120,9 @@ pub struct SessionSettings {
     /// Allow blocking/unblocking contacts.
     #[serde(default = "default_true")]
     pub allow_contacts_manage: bool,
+    /// Allow updating business profile, cover photo, and quick replies.
+    #[serde(default = "default_true")]
+    pub allow_business_manage: bool,
     /// Process and emit incoming messages (text, media, voice, reactions, edits, deletes) to WS/Webhook.
     #[serde(default = "default_true")]
     pub process_incoming_messages: bool,
@@ -164,6 +175,7 @@ impl Default for SessionSettings {
             allow_send_messages: true,
             allow_groups_manage: true,
             allow_contacts_manage: true,
+            allow_business_manage: true,
             process_incoming_messages: true,
             process_stories: true,
             process_receipts: true,
@@ -188,6 +200,7 @@ pub struct SessionSettingsPatch {
     pub allow_send_messages: Option<bool>,
     pub allow_groups_manage: Option<bool>,
     pub allow_contacts_manage: Option<bool>,
+    pub allow_business_manage: Option<bool>,
     pub process_incoming_messages: Option<bool>,
     pub process_stories: Option<bool>,
     pub process_receipts: Option<bool>,
@@ -215,6 +228,9 @@ impl SessionSettingsPatch {
         }
         if let Some(v) = self.allow_contacts_manage {
             target.allow_contacts_manage = v;
+        }
+        if let Some(v) = self.allow_business_manage {
+            target.allow_business_manage = v;
         }
         if let Some(v) = self.process_incoming_messages {
             target.process_incoming_messages = v;

@@ -12,6 +12,23 @@ use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 use crate::store::Scope;
 
+/// Reject an incoming WhatsApp voice or video call.
+///
+/// Requires `SessionAuth` (`calls:manage` scope), `process_calls` session capability, and JID access to `from_jid`.
+/// Sends a `<call><reject .../></call>` stanza to decline the call.
+///
+/// # Example
+///
+/// ```http
+/// POST /call/reject
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "call_id": "ABCD1234EFGH5678",
+///   "from_jid": "79991234567@s.whatsapp.net"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/call/reject",

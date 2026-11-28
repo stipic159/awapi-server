@@ -1,7 +1,9 @@
 pub mod admin;
+pub mod business;
 pub mod call;
 pub mod channel;
 pub mod chat;
+pub mod community;
 pub mod dto;
 pub mod group;
 pub mod labels;
@@ -108,6 +110,9 @@ impl Modify for SecurityAddon {
         chat::list_chats,
         chat::list_chat_messages,
         chat::get_chat_message,
+        chat::send_live_location,
+        chat::send_quiz,
+        chat::send_link_preview,
         media::send_media,
         media::download_media,
         group::create_group,
@@ -172,6 +177,31 @@ impl Modify for SecurityAddon {
         channel::vote_channel_poll,
         channel::edit_channel_message,
         channel::delete_channel_message,
+        channel::get_channel_invite_info,
+        channel::update_channel,
+        channel::set_channel_picture,
+        channel::remove_channel_picture,
+        channel::get_channel_followers,
+        business::get_catalog,
+        business::get_collections,
+        business::get_order,
+        business::update_business_profile,
+        business::set_cover_photo,
+        business::remove_cover_photo,
+        business::set_quick_reply,
+        business::delete_quick_reply,
+        business::send_product,
+        business::send_catalog,
+        community::list_communities,
+        community::create_community,
+        community::deactivate_community,
+        community::get_subgroups,
+        community::create_subgroup,
+        community::link_subgroups,
+        community::unlink_subgroups,
+        community::join_subgroup,
+        community::remove_participants,
+        community::send_comment,
         labels::edit_label,
         labels::label_chat,
         labels::label_message,
@@ -187,6 +217,15 @@ impl Modify for SecurityAddon {
 )]
 pub struct ApiDoc;
 
+/// Liveness probe returning server status and version.
+///
+/// Unauthenticated endpoint used by load balancers and container orchestrators to check that the HTTP server is up.
+///
+/// # Example
+///
+/// ```http
+/// GET /health
+/// ```
 #[utoipa::path(
     get,
     path = "/health",
@@ -199,6 +238,15 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+/// Readiness probe verifying SQLite control-plane storage connectivity.
+///
+/// Unauthenticated endpoint returning `200 OK` when the session database responds, or `503 Service Unavailable` otherwise.
+///
+/// # Example
+///
+/// ```http
+/// GET /readyz
+/// ```
 #[utoipa::path(
     get,
     path = "/readyz",
@@ -226,6 +274,15 @@ async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<HealthR
     }
 }
 
+/// Expose Prometheus text-format metrics for sessions, webhooks, and WebSocket connections.
+///
+/// Unauthenticated endpoint returning `awapi_sessions_total`, `awapi_webhook_events_total`, and `awapi_ws_connections_active`.
+///
+/// # Example
+///
+/// ```http
+/// GET /metrics
+/// ```
 async fn metrics(State(state): State<Arc<AppState>>) -> (StatusCode, [(&'static str, &'static str); 1], String) {
     let sess = state.manager.stats().await;
     let wh = state.webhook.stats();
@@ -366,6 +423,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/chat/{jid}", delete(chat::delete_chat))
         .route("/chat/send/list", post(chat::send_list))
         .route("/chat/send/event", post(chat::send_event))
+        .route("/chat/send/live-location", post(chat::send_live_location))
+        .route("/chat/send/quiz", post(chat::send_quiz))
+        .route("/chat/send/link-preview", post(chat::send_link_preview))
         .route("/chat/new-message-id", get(chat::new_message_id))
         .route("/chat/list", get(chat::list_chats))
         .route("/chat/{jid}/messages", get(chat::list_chat_messages))
@@ -473,6 +533,51 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/channel/{jid}/delete",
             post(channel::delete_channel_message),
         )
+        .route("/channel/invite-info", get(channel::get_channel_invite_info))
+        .route("/channel/update", patch(channel::update_channel))
+        .route(
+            "/channel/picture",
+            put(channel::set_channel_picture).delete(channel::remove_channel_picture),
+        )
+        .route("/channel/followers", get(channel::get_channel_followers))
+        .route("/business/catalog", get(business::get_catalog))
+        .route("/business/collections", get(business::get_collections))
+        .route("/business/orders/{order_id}", get(business::get_order))
+        .route("/business/profile", patch(business::update_business_profile))
+        .route("/business/profile/cover", put(business::set_cover_photo))
+        .route(
+            "/business/profile/cover/{id}",
+            delete(business::remove_cover_photo),
+        )
+        .route("/business/quick-replies", put(business::set_quick_reply))
+        .route(
+            "/business/quick-replies/{id}",
+            delete(business::delete_quick_reply),
+        )
+        .route("/business/send/product", post(business::send_product))
+        .route("/business/send/catalog", post(business::send_catalog))
+        .route("/community/list", get(community::list_communities))
+        .route("/community/create", post(community::create_community))
+        .route(
+            "/community/deactivate",
+            post(community::deactivate_community),
+        )
+        .route("/community/subgroups", get(community::get_subgroups))
+        .route(
+            "/community/subgroups/create",
+            post(community::create_subgroup),
+        )
+        .route("/community/subgroups/link", post(community::link_subgroups))
+        .route(
+            "/community/subgroups/unlink",
+            post(community::unlink_subgroups),
+        )
+        .route("/community/subgroups/join", post(community::join_subgroup))
+        .route(
+            "/community/participants/remove",
+            post(community::remove_participants),
+        )
+        .route("/community/comments/send", post(community::send_comment))
         .route("/labels", get(labels::list_labels))
         .route("/labels/edit", post(labels::edit_label))
         .route("/labels/chat", post(labels::label_chat))

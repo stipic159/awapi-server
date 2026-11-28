@@ -20,6 +20,25 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::Scope;
 
+/// Upload and send an image, video, audio, voice note, document, or sticker to a chat.
+///
+/// Requires `SessionAuth` (`media:upload` scope), `allow_send_messages` session capability, and respects token rate limits.
+/// Accepts either `application/json` (`base64` or `url` plus `SendMediaMeta` fields) or `multipart/form-data` (`meta` JSON part + `file` binary part).
+///
+/// # Example
+///
+/// ```http
+/// POST /media/send
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "79991234567",
+///   "kind": "image",
+///   "url": "https://example.com/photo.jpg",
+///   "caption": "Check this out"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/media/send",
@@ -188,6 +207,22 @@ async fn parse_multipart_media(
     Ok((meta, bytes))
 }
 
+/// Download and decrypt media bytes from a `media_handle` received in an incoming message event.
+///
+/// Requires `SessionAuth` (`media:read` scope) and respects token rate limits.
+/// Returns the raw decrypted bytes with the original `Content-Type`. If S3 is enabled on the session, also uploads the file and sets `X-Awapi-S3-Url`.
+///
+/// # Example
+///
+/// ```http
+/// POST /media/download
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "media_handle": "<hmac_signed_media_handle>"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/media/download",

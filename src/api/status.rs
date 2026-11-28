@@ -39,6 +39,24 @@ fn map_font(idx: Option<i32>) -> wa::message::extended_text_message::FontType {
     }
 }
 
+/// Publish a text status (WhatsApp Story) to `status@broadcast`.
+///
+/// Requires `SessionAuth` (`status:send` scope). Supports custom ARGB `background_argb`, `font` (0..=5), `privacy` (`contacts`, `allow_list`, `deny_list`), and `recipients`.
+///
+/// # Example
+///
+/// ```http
+/// POST /status/text
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "text": "Hello from AWAPI!",
+///   "background_argb": 4278209856,
+///   "privacy": "contacts",
+///   "recipients": ["79991234567"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/status/text",
@@ -76,6 +94,24 @@ pub async fn send_text_status(
     }))
 }
 
+/// Publish an image status (WhatsApp Story) to `status@broadcast`.
+///
+/// Requires `SessionAuth` (`status:send` scope). Accepts `base64` or `url`, optional `caption`, `privacy`, and `recipients`.
+///
+/// # Example
+///
+/// ```http
+/// POST /status/image
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "url": "https://example.com/story.jpg",
+///   "caption": "New release!",
+///   "privacy": "contacts",
+///   "recipients": ["79991234567"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/status/image",
@@ -113,6 +149,25 @@ pub async fn send_image_status(
     }))
 }
 
+/// Publish a video status (WhatsApp Story) to `status@broadcast`.
+///
+/// Requires `SessionAuth` (`status:send` scope). Accepts `base64` or `url`, optional `duration_seconds`, `caption`, `privacy`, and `recipients`.
+///
+/// # Example
+///
+/// ```http
+/// POST /status/video
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "url": "https://example.com/clip.mp4",
+///   "duration_seconds": 15,
+///   "caption": "Demo clip",
+///   "privacy": "contacts",
+///   "recipients": ["79991234567"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/status/video",
@@ -157,6 +212,23 @@ pub async fn send_video_status(
     }))
 }
 
+/// Revoke (delete) a previously published status (WhatsApp Story).
+///
+/// Requires `SessionAuth` (`status:send` scope). Sends a revoke stanza for `message_id` to the specified `recipients`.
+///
+/// # Example
+///
+/// ```http
+/// POST /status/revoke
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "privacy": "contacts",
+///   "recipients": ["79991234567"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/status/revoke",

@@ -14,6 +14,24 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::{CachedLabelRecord, Scope};
 
+/// Create, update, or delete a WhatsApp Business label.
+///
+/// Requires `SessionAuth` (`labels:manage` scope). Generates a UUID `label_id` if omitted; set `deleted: true` to remove an existing label.
+/// Also updates the local read-cache.
+///
+/// # Example
+///
+/// ```http
+/// POST /labels/edit
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "VIP Customer",
+///   "color": 3,
+///   "deleted": false
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/labels/edit",
@@ -64,6 +82,23 @@ pub async fn edit_label(
     }))
 }
 
+/// Attach or remove a WhatsApp Business label on a chat.
+///
+/// Requires `SessionAuth` (`labels:manage` scope) and JID access to `chat_jid`. Set `add: false` to detach the label.
+///
+/// # Example
+///
+/// ```http
+/// POST /labels/chat
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "label_id": "1",
+///   "chat_jid": "79991234567@s.whatsapp.net",
+///   "add": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/labels/chat",
@@ -107,6 +142,24 @@ pub async fn label_chat(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Attach or remove a WhatsApp Business label on a specific message.
+///
+/// Requires `SessionAuth` (`labels:manage` scope) and JID access to `chat_jid`. Set `add: false` to detach the label.
+///
+/// # Example
+///
+/// ```http
+/// POST /labels/message
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "label_id": "1",
+///   "chat_jid": "79991234567@s.whatsapp.net",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "add": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/labels/message",
@@ -143,6 +196,16 @@ pub async fn label_message(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// List all WhatsApp Business labels stored in the session's local read-cache.
+///
+/// Requires `SessionAuth` (`labels:read` scope). Works even when the WhatsApp socket is disconnected.
+///
+/// # Example
+///
+/// ```http
+/// GET /labels
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/labels",
@@ -158,6 +221,16 @@ pub async fn list_labels(
     Ok(Json(labels))
 }
 
+/// List all cached labels attached to a specific chat.
+///
+/// Requires `SessionAuth` (`labels:read` scope) and JID access to `jid`.
+///
+/// # Example
+///
+/// ```http
+/// GET /labels/chats/79991234567@s.whatsapp.net
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/labels/chats/{jid}",
@@ -181,6 +254,16 @@ pub async fn list_chat_labels(
     Ok(Json(labels))
 }
 
+/// List all cached chat JIDs that have a given label attached.
+///
+/// Requires `SessionAuth` (`labels:read` scope).
+///
+/// # Example
+///
+/// ```http
+/// GET /labels/1/chats
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/labels/{label_id}/chats",

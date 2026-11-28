@@ -14,12 +14,14 @@ use crate::api::dto::{
     EditMessageRequest, ForwardMessageRequest, ListChatsQuery, ListMessagesQuery,
     MarkPlayedRequest, MarkReadRequest, MessageSentResponse, MuteChatRequest, NewMessageIdResponse,
     OkResponse, PinChatRequest, PinMessageRequest, PollVoteRequest, PresenceRequest,
-    SendCarouselRequest, SendContactRequest, SendEventRequest, SendListRequest,
-    SendLocationRequest, SendPollRequest, SendReactionRequest, SendTemplateButtonDto,
-    SendTemplateRequest, SendTextRequest, StarMessageRequest, UnreadChatRequest,
+    SendCarouselRequest, SendContactRequest, SendEventRequest, SendLinkPreviewRequest,
+    SendListRequest, SendLiveLocationRequest, SendLocationRequest, SendPollRequest,
+    SendQuizRequest, SendReactionRequest, SendTemplateButtonDto, SendTemplateRequest,
+    SendTextRequest, StarMessageRequest, UnreadChatRequest,
 };
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
+use crate::engine::media::decode_base64_media;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::{CachedChatRecord, CachedMessageRecord, Scope};
@@ -31,6 +33,25 @@ async fn check_rate_limit(state: &AppState, auth: &SessionAuth) -> Result<(), Ap
         .await
 }
 
+/// Send a text message to a chat or group.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Supports optional quote-reply context (`reply_to_id`, `reply_to_participant`, `reply_to_text`) and `@` mentions (`mentioned_jids`). Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/text
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "text": "Hello from AWAPI!",
+///   "reply_to_id": "3EB0C767D097B7C7C030",
+///   "mentioned_jids": ["15559876543@s.whatsapp.net"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/text",
@@ -99,6 +120,25 @@ pub async fn send_text(
 
 
 
+/// Send or remove an emoji reaction on a message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Pass an empty `emoji` string to remove an existing reaction; set `participant_jid` when reacting in a group. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/react
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "emoji": "👍",
+///   "from_me": false
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/react",
@@ -146,6 +186,24 @@ pub async fn react(
 }
 
 
+/// Edit the text of a previously sent message.
+///
+/// Requires `messages:modify` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Replaces the message content with `text` for the given `message_id` in the target chat. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/edit
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "text": "Updated message text"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/edit",
@@ -195,6 +253,24 @@ pub async fn edit(
 }
 
 
+/// Delete (revoke) a message for everyone in a chat.
+///
+/// Requires `messages:modify` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Revokes as sender when `from_me` is true (default), or as group admin when `from_me` is false (requires `participant_jid`). Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/delete
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "from_me": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/delete",
@@ -248,6 +324,23 @@ pub async fn delete(
 }
 
 
+/// Mark one or more messages as read.
+///
+/// Requires `messages:read` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends read receipts for `message_ids` in the target chat, optionally specifying `sender_jid` for group messages. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/markread
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "message_ids": ["3EB0C767D097B7C7C030"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/markread",
@@ -289,6 +382,23 @@ pub async fn mark_read(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Send a chat presence indicator (typing, recording, or paused).
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Accepts `state` as `"composing"`, `"recording"`, or `"paused"`. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/presence
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "state": "composing"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/presence",
@@ -331,6 +441,25 @@ pub async fn presence(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Create and send a poll message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends a poll with `question`, `options`, and `selectable_count` (defaults to `1`). Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/poll
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "120363012345678901@g.us",
+///   "question": "Where should we eat?",
+///   "options": ["Pizza", "Sushi", "Tacos"],
+///   "selectable_count": 1
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/poll",
@@ -372,6 +501,25 @@ pub async fn send_poll(
     }))
 }
 
+/// Submit a vote on an existing poll message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Uses the 64-character hex `message_secret` to encrypt `selected_options`; `poll_creator_jid` defaults to the session's phone JID. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/poll/vote
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "120363012345678901@g.us",
+///   "poll_message_id": "3EB0C767D097B7C7C030",
+///   "message_secret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+///   "selected_options": ["Pizza"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/poll/vote",
@@ -430,6 +578,26 @@ pub async fn poll_vote(
 }
 
 
+/// Send a static location pin message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends `latitude` and `longitude` with optional `name` and `address` fields. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/location
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "latitude": 37.7749,
+///   "longitude": -122.4194,
+///   "name": "San Francisco",
+///   "address": "California, USA"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/location",
@@ -479,6 +647,24 @@ pub async fn send_location(
 }
 
 
+/// Send a vCard contact card message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends a `ContactMessage` with `display_name` and raw `vcard` payload. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/contact
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "display_name": "Jane Doe",
+///   "vcard": "BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nTEL;type=CELL:+15559876543\nEND:VCARD"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/contact",
@@ -526,6 +712,23 @@ pub async fn send_contact(
 }
 
 
+/// Mark audio or voice note messages as played.
+///
+/// Requires `messages:read` scope, JID access, and rate-limit check.
+/// Sends played receipts for `message_ids` in the target chat, optionally specifying `sender_jid` for groups. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/markplayed
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "message_ids": ["3EB0C767D097B7C7C030"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/markplayed",
@@ -559,6 +762,26 @@ pub async fn mark_played(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Pin or unpin a message in a chat.
+///
+/// Requires `messages:modify` scope, JID access, and rate-limit check.
+/// When `pin` is true (default), `duration_seconds` maps to 24h (`<= 86400`), 7d (`<= 604800` or omitted), or 30d. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/pin
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "120363012345678901@g.us",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "from_me": true,
+///   "duration_seconds": 604800,
+///   "pin": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/pin",
@@ -620,6 +843,23 @@ pub async fn pin_message(
 }
 
 
+/// Pin or unpin a chat in the chat list.
+///
+/// Requires `messages:modify` scope, JID access, and rate-limit check.
+/// Pins when `pin` is true (default) or unpins when false. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/pinchat
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "chat_jid": "15551234567@s.whatsapp.net",
+///   "pin": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/pinchat",
@@ -656,6 +896,25 @@ pub async fn pin_chat(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Star or unstar a message.
+///
+/// Requires `messages:modify` scope, JID access, and rate-limit check.
+/// Stars when `star` is true (default) or unstars when false; `from_me` defaults to false. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/star
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "from_me": false,
+///   "star": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/star",
@@ -706,6 +965,24 @@ pub async fn star_message(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Mute or unmute notifications for a chat.
+///
+/// Requires `messages:modify` scope, JID access, and rate-limit check.
+/// Mutes indefinitely when `mute` is true (default) without `duration_seconds`, or for a positive `duration_seconds` offset. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/mute
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "chat_jid": "15551234567@s.whatsapp.net",
+///   "mute": true,
+///   "duration_seconds": 28800
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/mute",
@@ -756,6 +1033,23 @@ pub async fn mute_chat(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Mark a chat as unread or read.
+///
+/// Requires `messages:modify` scope, JID access, and rate-limit check.
+/// Sets the chat's unread state based on `unread` (defaults to true). Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/unread
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "chat_jid": "15551234567@s.whatsapp.net",
+///   "unread": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/unread",
@@ -813,6 +1107,28 @@ fn build_native_flow_button(
     nf_btn
 }
 
+/// Send an interactive template message with native flow buttons.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Supports `button_type` values `"quick_reply"`, `"cta_url"`, `"cta_call"`, and `"cta_copy"`, plus optional `footer` and `reply_to_id`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/template
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "text": "Choose an option below:",
+///   "footer": "AWAPI Support",
+///   "buttons": [
+///     { "id": "opt_1", "display_text": "Confirm", "button_type": "quick_reply" },
+///     { "display_text": "Visit Site", "button_type": "cta_url", "payload": "https://example.com" }
+///   ]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/template",
@@ -887,6 +1203,32 @@ pub async fn send_template(
 }
 
 
+/// Send an interactive carousel message containing multiple cards.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Each card in `cards` includes a `title`, optional `body` and `footer`, and native flow `buttons`. Supports optional `text` and `reply_to_id`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/carousel
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "text": "Featured items:",
+///   "cards": [
+///     {
+///       "title": "Starter Plan",
+///       "body": "Basic access",
+///       "buttons": [
+///         { "id": "plan_starter", "display_text": "Select", "button_type": "quick_reply" }
+///       ]
+///     }
+///   ]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/carousel",
@@ -985,6 +1327,24 @@ pub async fn send_carousel(
     }))
 }
 
+/// Forward a cached message to another chat.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access for both `from_chat_jid` and `to_chat_jid`, and rate-limit check.
+/// Looks up `message_id` in the quote cache or persistent message cache (requires `store_message_history` for older messages). Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/forward
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "from_chat_jid": "15551234567@s.whatsapp.net",
+///   "message_id": "3EB0C767D097B7C7C030",
+///   "to_chat_jid": "120363012345678901@g.us"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/forward",
@@ -1048,6 +1408,23 @@ pub async fn forward_message(
     }))
 }
 
+/// Archive or unarchive a chat.
+///
+/// Requires `messages:modify` scope and JID access.
+/// Archives when `archive` is true (default) or unarchives when false, and updates the local read cache flag. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/archive
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "chat_jid": "15551234567@s.whatsapp.net",
+///   "archive": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/archive",
@@ -1092,6 +1469,24 @@ pub async fn archive_chat(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Clear all messages in a chat.
+///
+/// Requires `messages:modify` scope and JID access.
+/// Clears chat history on WhatsApp and removes cached messages for `chat_jid` from the local read cache. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/clear
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "chat_jid": "15551234567@s.whatsapp.net",
+///   "keep_starred": false,
+///   "delete_media": false
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/clear",
@@ -1123,6 +1518,17 @@ pub async fn clear_chat(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Delete a chat from the chat list.
+///
+/// Requires `messages:modify` scope and JID access for the path parameter `jid`.
+/// Deletes the chat on WhatsApp and removes it from the local read cache. Returns `OkResponse`.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /chat/15551234567@s.whatsapp.net
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     delete,
     path = "/chat/{jid}",
@@ -1152,6 +1558,34 @@ pub async fn delete_chat(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Send an interactive single-select list message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends a `ListMessage` with `body`, `button_text`, `sections` of selectable rows, and optional `title` and `footer`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/list
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "title": "Menu",
+///   "body": "Select a category:",
+///   "footer": "Powered by AWAPI",
+///   "button_text": "Open Menu",
+///   "sections": [
+///     {
+///       "title": "Drinks",
+///       "rows": [
+///         { "id": "coffee", "title": "Coffee", "description": "Hot espresso" }
+///       ]
+///     }
+///   ]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/list",
@@ -1224,6 +1658,28 @@ pub async fn send_list(
     }))
 }
 
+/// Create and send a calendar event message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Accepts `name`, `start_time` (Unix timestamp), and optional `description`, `end_time`, `location_name`, `join_link`, and `extra_guests_allowed`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/event
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "120363012345678901@g.us",
+///   "name": "Weekly Sync",
+///   "description": "Project status update",
+///   "start_time": 1735689600,
+///   "end_time": 1735693200,
+///   "location_name": "Online",
+///   "extra_guests_allowed": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/chat/send/event",
@@ -1280,6 +1736,17 @@ pub async fn send_event(
     }))
 }
 
+/// Generate a new WhatsApp message ID without sending a message.
+///
+/// Requires `messages:send` scope.
+/// Useful for pre-allocating an ID before sending or correlating messages. Returns `NewMessageIdResponse`.
+///
+/// # Example
+///
+/// ```http
+/// GET /chat/new-message-id
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/chat/new-message-id",
@@ -1298,6 +1765,17 @@ pub async fn new_message_id(
     }))
 }
 
+/// List cached chats for the current session.
+///
+/// Requires `messages:read` scope and `store_message_history` enabled on the session to populate the cache.
+/// Supports `limit` (default `50`) and `offset` (default `0`) query parameters, filtered by token JID ACLs. Returns `Vec<CachedChatRecord>`.
+///
+/// # Example
+///
+/// ```http
+/// GET /chat/list?limit=50&offset=0
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/chat/list",
@@ -1326,6 +1804,17 @@ pub async fn list_chats(
     Ok(Json(filtered))
 }
 
+/// List cached messages in a specific chat.
+///
+/// Requires `messages:read` scope and JID access for the path parameter `jid`.
+/// Supports `limit` (default `50`) and `before` (Unix timestamp cursor) query parameters. Returns `Vec<CachedMessageRecord>`.
+///
+/// # Example
+///
+/// ```http
+/// GET /chat/15551234567@s.whatsapp.net/messages?limit=50
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/chat/{jid}/messages",
@@ -1355,6 +1844,17 @@ pub async fn list_chat_messages(
     Ok(Json(msgs))
 }
 
+/// Get a single cached message by chat JID and message ID.
+///
+/// Requires `messages:read` scope and JID access for the path parameter `jid`.
+/// Returns `CachedMessageRecord` or `404 Not Found` if not present in the local read cache.
+///
+/// # Example
+///
+/// ```http
+/// GET /chat/15551234567@s.whatsapp.net/messages/3EB0C767D097B7C7C030
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/chat/{jid}/messages/{message_id}",
@@ -1380,4 +1880,218 @@ pub async fn get_chat_message(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("message '{message_id}' not found")))?;
     Ok(Json(msg))
+}
+
+/// Send a live location update message.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends `latitude` and `longitude` with optional telemetry (`accuracy_in_meters`, `speed_in_mps`, `degrees_clockwise`, `sequence_number`), `caption`, and `jpeg_thumbnail_base64`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/live-location
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "latitude": 37.7749,
+///   "longitude": -122.4194,
+///   "accuracy_in_meters": 10,
+///   "caption": "On my way",
+///   "sequence_number": 1
+/// }
+/// ```
+#[utoipa::path(
+    post,
+    path = "/chat/send/live-location",
+    request_body = SendLiveLocationRequest,
+    responses((status = 200, description = "Live location message sent", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn send_live_location(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SendLiveLocationRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+
+    let thumb = match req.jpeg_thumbnail_base64.as_deref() {
+        Some(b64) => Some(decode_base64_media(b64, state.config.max_media_bytes)?),
+        None => None,
+    };
+
+    let mut live = wa::message::LiveLocationMessage::default();
+    live.degrees_latitude = Some(req.latitude);
+    live.degrees_longitude = Some(req.longitude);
+    live.accuracy_in_meters = req.accuracy_in_meters;
+    live.speed_in_mps = req.speed_in_mps;
+    live.degrees_clockwise_from_magnetic_north = req.degrees_clockwise;
+    live.caption = req.caption;
+    live.sequence_number = req.sequence_number;
+    live.jpeg_thumbnail = thumb;
+
+    let mut msg = wa::Message::default();
+    msg.live_location_message = Some(live).into();
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .send(SendRequest::new(&chat_jid, msg))
+        .await
+        .map_err(|e| ApiError::Internal(format!("send_live_location failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse {
+        message_id: res.message_id.to_string(),
+        chat_jid: chat_str,
+        timestamp: Utc::now(),
+    }))
+}
+
+/// Create and send a quiz poll with a designated correct answer.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// `correct_option` is the 0-based index of the correct answer in `options`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/quiz
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "120363012345678901@g.us",
+///   "question": "What is the capital of France?",
+///   "options": ["Berlin", "Paris", "Madrid"],
+///   "correct_option": 1
+/// }
+/// ```
+#[utoipa::path(
+    post,
+    path = "/chat/send/quiz",
+    request_body = SendQuizRequest,
+    responses((status = 200, description = "Quiz poll sent", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn send_quiz(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SendQuizRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let created = client
+        .polls()
+        .create_quiz(chat_jid, &req.question, &req.options, req.correct_option)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("send_quiz failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse {
+        message_id: created.send_result().message_id.to_string(),
+        chat_jid: chat_str,
+        timestamp: Utc::now(),
+    }))
+}
+
+/// Send a text message with a custom link preview card.
+///
+/// Requires `messages:send` scope, `allow_send_messages` session capability, JID access, and rate-limit check.
+/// Sends an `ExtendedTextMessage` with `text` and optional `matched_text`, `title`, `description`, and `jpeg_thumbnail_base64`. Returns `MessageSentResponse`.
+///
+/// # Example
+///
+/// ```http
+/// POST /chat/send/link-preview
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "to": "15551234567@s.whatsapp.net",
+///   "text": "Check out https://example.com",
+///   "matched_text": "https://example.com",
+///   "title": "Example Domain",
+///   "description": "Documentation and examples"
+/// }
+/// ```
+#[utoipa::path(
+    post,
+    path = "/chat/send/link-preview",
+    request_body = SendLinkPreviewRequest,
+    responses((status = 200, description = "Custom link preview message sent", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn send_link_preview(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SendLinkPreviewRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+
+    let thumb = match req.jpeg_thumbnail_base64.as_deref() {
+        Some(b64) => Some(decode_base64_media(b64, state.config.max_media_bytes)?),
+        None => None,
+    };
+
+    let mut ext = wa::message::ExtendedTextMessage::default();
+    ext.text = Some(req.text);
+    ext.matched_text = req.matched_text;
+    ext.title = req.title;
+    ext.description = req.description;
+    ext.jpeg_thumbnail = thumb;
+
+    let mut msg = wa::Message::default();
+    msg.extended_text_message = Some(ext).into();
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .send(SendRequest::new(&chat_jid, msg))
+        .await
+        .map_err(|e| ApiError::Internal(format!("send_link_preview failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse {
+        message_id: res.message_id.to_string(),
+        chat_jid: chat_str,
+        timestamp: Utc::now(),
+    }))
 }

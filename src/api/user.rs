@@ -29,6 +29,22 @@ pub struct AvatarQuery {
     pub preview: bool,
 }
 
+/// Check whether phone numbers or JIDs are registered on WhatsApp.
+///
+/// Requires the `contacts:read` scope and is subject to token rate limiting.
+/// Returns registration and business-account status for each requested entry.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/check
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "phones": ["79991234567", "79990000000"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/check",
@@ -77,6 +93,22 @@ pub async fn check_users(
     ))
 }
 
+/// Fetch profile info (status text, picture ID, LID/PN mapping) for users.
+///
+/// Requires the `contacts:read` scope and is subject to token rate limiting.
+/// Returns a list of `UserInfoItem` records for the requested `jids`.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/info
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jids": ["79991234567@s.whatsapp.net"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/info",
@@ -125,6 +157,17 @@ pub async fn user_info(
     ))
 }
 
+/// Look up the profile picture URL metadata for a user or group by path JID.
+///
+/// Requires the `contacts:read` scope and JID access to `{jid}`. Pass
+/// `?preview=true` to request the thumbnail instead of the full-resolution image.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/79991234567@s.whatsapp.net/avatar?preview=false
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/{jid}/avatar",
@@ -144,6 +187,17 @@ pub async fn get_avatar(
     get_avatar_impl(auth, state, Some(jid), query).await
 }
 
+/// Look up the profile picture URL metadata for a user or group via query parameter.
+///
+/// Requires the `contacts:read` scope and JID access to the target `jid`.
+/// `jid` is required; pass `preview=true` to request the preview thumbnail.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/avatar?jid=79991234567@s.whatsapp.net&preview=true
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/avatar",
@@ -215,6 +269,22 @@ async fn get_avatar_impl(
     }))
 }
 
+/// Block a WhatsApp user.
+///
+/// Requires the `contacts:manage` scope, `allow_contacts_manage` capability, and
+/// JID access to `jid`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/block
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "79991234567@s.whatsapp.net"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/block",
@@ -249,6 +319,22 @@ pub async fn block_user(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Unblock a previously blocked WhatsApp user.
+///
+/// Requires the `contacts:manage` scope, `allow_contacts_manage` capability, and
+/// JID access to `jid`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/unblock
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "79991234567@s.whatsapp.net"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/unblock",
@@ -283,6 +369,16 @@ pub async fn unblock_user(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// List all JIDs currently on the account's blocklist.
+///
+/// Requires the `contacts:read` scope. Returns `{ "jids": [...] }`.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/blocklist
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/blocklist",
@@ -306,6 +402,18 @@ pub async fn blocklist(
     }))
 }
 
+/// Fetch the current account privacy settings.
+///
+/// Requires the `session:read` scope. Returns a list of privacy categories
+/// (`last`, `online`, `profile`, `status`, `groupadd`, `readreceipts`, `calladd`,
+/// `messages`, `defense`) and their configured values.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/privacy
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/privacy",
@@ -335,6 +443,23 @@ pub async fn get_privacy(
     Ok(Json(UserPrivacyResponse { settings }))
 }
 
+/// Update a single account privacy setting.
+///
+/// Requires the `session:manage` scope. Validates that `value` is allowed for
+/// the given `category` and returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/privacy
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "category": "last",
+///   "value": "contacts"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/privacy",
@@ -365,6 +490,22 @@ pub async fn set_privacy(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Subscribe to presence (online/last-seen) updates for a user.
+///
+/// Requires the `contacts:read` scope and JID access to `jid`. Subsequent
+/// presence updates are cached and can be queried via `/user/presence`.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/presence/subscribe
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "79991234567@s.whatsapp.net"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/presence/subscribe",
@@ -390,6 +531,22 @@ pub async fn presence_subscribe(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Fetch WhatsApp Business profile details for a user JID.
+///
+/// Requires the `contacts:read` scope and JID access to `jid`. Returns
+/// `found: false` with empty metadata if the account has no business profile.
+///
+/// # Example
+///
+/// ```http
+/// POST /user/business-profile
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "jid": "79991234567@s.whatsapp.net"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/user/business-profile",
@@ -441,6 +598,17 @@ pub async fn business_profile(
     }))
 }
 
+/// List known contacts from the local session LID-mapping cache.
+///
+/// Requires the `contacts:read` scope. Returns each contact's `jid`, `phone`,
+/// and `lid` from the session persistence store.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/contacts
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/contacts",
@@ -472,6 +640,17 @@ pub async fn list_contacts(
     Ok(Json(contacts))
 }
 
+/// List all cached LID-to-phone-number mappings for the session.
+///
+/// Requires the `contacts:read` scope. Returns an array of `{ lid, phone_number }`
+/// pairs from the local persistence backend.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/lids
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/lids",
@@ -501,6 +680,17 @@ pub async fn list_lids(
     ))
 }
 
+/// Resolve a phone number from a WhatsApp LID.
+///
+/// Requires the `contacts:read` scope. Accepts either a bare LID user or a full
+/// `@lid` JID and returns `404` if no mapping is cached.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/lids/123456789012345@lid
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/lids/{lid}",
@@ -532,6 +722,17 @@ pub async fn get_pn_by_lid(
     }))
 }
 
+/// Resolve a WhatsApp LID from a phone number.
+///
+/// Requires the `contacts:read` scope. Strips any leading `+` or `@...` suffix
+/// and returns `404` if no LID mapping is known for the phone number.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/lids/pn/79991234567
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/lids/pn/{phone}",
@@ -562,6 +763,17 @@ pub async fn get_lid_by_pn(
     }))
 }
 
+/// List all cached presence entries for subscribed contacts.
+///
+/// Requires the `contacts:read` scope. Returns availability, `last_seen`, and
+/// `updated_at` timestamps for contacts with cached presence state.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/presence
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/presence",
@@ -577,6 +789,17 @@ pub async fn list_presence(
     Ok(Json(list))
 }
 
+/// Get the cached presence state for a specific user.
+///
+/// Requires the `contacts:read` scope and JID access to `{jid}`. If no presence
+/// is cached yet, automatically subscribes to the user's presence and returns `404`.
+///
+/// # Example
+///
+/// ```http
+/// GET /user/presence/79991234567@s.whatsapp.net
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/presence/{jid}",

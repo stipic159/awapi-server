@@ -31,6 +31,23 @@ pub struct InviteLinkQuery {
     pub reset: bool,
 }
 
+/// Create a new WhatsApp group with initial participants.
+///
+/// Requires the `groups:manage` scope, the `allow_groups_manage` session capability,
+/// and is subject to token rate limiting. Returns the created group's metadata.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/create
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "subject": "Project Team",
+///   "participants": ["79991234567@s.whatsapp.net"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/create",
@@ -74,6 +91,17 @@ pub async fn create_group(
     Ok(Json(map_group_metadata(created.metadata)))
 }
 
+/// List all WhatsApp groups the session is participating in.
+///
+/// Requires the `groups:read` scope. Results are filtered by the token's JID ACL
+/// and return an overview of each group (`jid`, `subject`, `participant_count`).
+///
+/// # Example
+///
+/// ```http
+/// GET /group/list
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/group/list",
@@ -105,6 +133,17 @@ pub async fn list_groups(
     Ok(Json(list))
 }
 
+/// Fetch full metadata for a WhatsApp group.
+///
+/// Requires the `groups:read` scope and JID access to `{jid}`. Returns the group's
+/// subject, description, owner, settings, and participant list.
+///
+/// # Example
+///
+/// ```http
+/// GET /group/120363000000000000@g.us
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/group/{jid}",
@@ -131,6 +170,17 @@ pub async fn get_group(
     Ok(Json(map_group_metadata(meta)))
 }
 
+/// Retrieve (or optionally reset) the invite link for a group.
+///
+/// Requires the `groups:read` scope and JID access to `{jid}`. Pass `?reset=true`
+/// to revoke the existing invite link and generate a new one.
+///
+/// # Example
+///
+/// ```http
+/// GET /group/120363000000000000@g.us/invitelink?reset=false
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/group/{jid}/invitelink",
@@ -162,6 +212,23 @@ pub async fn invite_link(
     }))
 }
 
+/// Add, remove, promote, or demote participants in a group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. `action` must be one of `add`, `remove`, `promote`, or `demote`.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/participants
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "action": "add",
+///   "participants": ["79991234567@s.whatsapp.net"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/participants",
@@ -227,6 +294,25 @@ pub async fn update_participants(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Update one or more settings on a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Any omitted fields remain unchanged.
+///
+/// # Example
+///
+/// ```http
+/// PATCH /group/120363000000000000@g.us/settings
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "subject": "Updated Group Name",
+///   "locked": true,
+///   "announce": false,
+///   "ephemeral_seconds": 86400
+/// }
+/// ```
 #[utoipa::path(
     patch,
     path = "/group/{jid}/settings",
@@ -312,6 +398,22 @@ async fn require_group_manage(
     Ok(jid)
 }
 
+/// Update the subject (name) of a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/name
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "Engineering Sync"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/name",
@@ -337,6 +439,22 @@ pub async fn set_group_name(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Set or replace the profile photo of a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Accepts raw base64 or a `data:...;base64,...` URI in `image_base64`.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/photo
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "image_base64": "/9j/4AAQSkZJRgABAQAAAQABAAD..."
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/photo",
@@ -370,6 +488,17 @@ pub async fn set_group_photo(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Remove the profile photo of a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/photo/remove
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/photo/remove",
@@ -392,6 +521,22 @@ pub async fn remove_group_photo(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Lock or unlock group info editing (restrict to admins only).
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/locked
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "locked": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/locked",
@@ -416,6 +561,22 @@ pub async fn set_group_locked(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Set who can add new members to a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. `mode` must be `"all_member_add"` or `"admin_add"`.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/memberaddmode
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "mode": "admin_add"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/memberaddmode",
@@ -449,6 +610,22 @@ pub async fn set_group_member_add_mode(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Configure disappearing messages (ephemeral timer) for a group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. `duration_seconds` is typically `0` (off), `86400`, `604800`, or `7776000`.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/ephemeral
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "duration_seconds": 604800
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/ephemeral",
@@ -473,6 +650,17 @@ pub async fn set_group_ephemeral(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// List pending membership approval requests for a group.
+///
+/// Requires the `groups:read` scope and JID access to `{jid}`. Returns a list of
+/// pending requester JIDs and request timestamps.
+///
+/// # Example
+///
+/// ```http
+/// GET /group/120363000000000000@g.us/requestparticipants
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/group/{jid}/requestparticipants",
@@ -506,6 +694,23 @@ pub async fn get_request_participants(
     ))
 }
 
+/// Approve or reject pending membership requests for a group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. `action` must be `"approve"` or `"reject"`.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/updaterequestparticipants
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "action": "approve",
+///   "participants": ["79991234567@s.whatsapp.net"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/updaterequestparticipants",
@@ -557,6 +762,22 @@ pub async fn update_request_participants(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Enable or disable admin join approval mode for a group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/joinapprovalmode
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "enabled": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/joinapprovalmode",
@@ -586,6 +807,22 @@ pub async fn set_group_join_approval_mode(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Join a WhatsApp group using an invite code.
+///
+/// Requires the `groups:manage` scope and `allow_groups_manage` capability.
+/// Returns a JSON object with the `joined` result.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/join
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "invite_code": "AbCdEfGhIjKlMnOpQrStUv"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/join",
@@ -616,6 +853,16 @@ pub async fn join_group(
     Ok(Json(serde_json::json!({ "joined": format!("{res:?}") })))
 }
 
+/// Preview group metadata for a WhatsApp invite code without joining.
+///
+/// Requires the `groups:read` scope. Pass `invite_code` as a query parameter.
+///
+/// # Example
+///
+/// ```http
+/// GET /group/join-info?invite_code=AbCdEfGhIjKlMnOpQrStUv
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/group/join-info",
@@ -638,6 +885,17 @@ pub async fn group_join_info(
     Ok(Json(map_group_metadata(meta)))
 }
 
+/// Leave a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/leave
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/leave",
@@ -660,6 +918,22 @@ pub async fn leave_group(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Set or clear the description of a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Pass `null` for `description` to clear it.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/description
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "description": "Official project discussion group"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/description",
@@ -689,6 +963,17 @@ pub async fn set_group_description(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Revoke the current group invite link and generate a new one.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns the newly generated invite link.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/invitelink/revoke
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/invitelink/revoke",
@@ -714,6 +999,22 @@ pub async fn revoke_group_invite_link(
     }))
 }
 
+/// Set your own member label (tag) inside a WhatsApp group.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. Returns `{ "ok": true }` on success.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/member-label
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "label": "Moderator"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/member-label",
@@ -738,6 +1039,22 @@ pub async fn set_group_member_label(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Configure who can share recent chat history with new group members.
+///
+/// Requires the `groups:manage` scope, `allow_groups_manage` capability, and JID
+/// access to `{jid}`. `mode` must be `"all"` or `"admins"`.
+///
+/// # Example
+///
+/// ```http
+/// POST /group/120363000000000000@g.us/share-history-mode
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "mode": "admins"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/group/{jid}/share-history-mode",

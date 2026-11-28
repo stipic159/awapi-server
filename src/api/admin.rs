@@ -19,6 +19,26 @@ use crate::store::{
     SessionRecord, SessionTokenRecord,
 };
 
+/// Create a new WhatsApp session with an initial API token.
+///
+/// Validates optional `proxy_url` and `webhook_url`, persists the session, issues an
+/// initial token (defaulting to `["*"]` if `initial_scopes` is omitted or empty), and
+/// registers the runtime slot. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// POST /admin/sessions
+/// Authorization: Bearer <admin_secret>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "support-line",
+///   "webhook_url": "https://example.com/webhooks/awapi",
+///   "webhook_events": ["message", "session_status"],
+///   "initial_scopes": ["*"]
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/admin/sessions",
@@ -95,6 +115,16 @@ pub async fn create_session(
     ))
 }
 
+/// List all configured sessions.
+///
+/// Returns every persisted `SessionRecord` in the store. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// GET /admin/sessions
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     get,
     path = "/admin/sessions",
@@ -112,6 +142,17 @@ pub async fn list_sessions(
     Ok(Json(sessions))
 }
 
+/// Delete a session and its on-disk data.
+///
+/// Unregisters the runtime slot, deletes the session record from the store, and removes
+/// the session's local directory if it exists. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /admin/sessions/sess_0123456789abcdef
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     delete,
     path = "/admin/sessions/{id}",
@@ -138,6 +179,24 @@ pub async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Create a scoped API token for a session.
+///
+/// Generates a new bearer token with optional scopes, JID allow/deny lists, rate limit,
+/// and expiration timestamp. The raw token is returned only once. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// POST /admin/sessions/sess_0123456789abcdef/tokens
+/// Authorization: Bearer <admin_secret>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "notifier-bot",
+///   "scopes": ["session:read", "messages:send"],
+///   "rate_limit_per_min": 60
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/admin/sessions/{id}/tokens",
@@ -188,6 +247,17 @@ pub async fn create_token(
     ))
 }
 
+/// List all API tokens belonging to a session.
+///
+/// Returns token metadata records (excluding raw secrets) for the given session ID, or
+/// `404` if the session does not exist. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// GET /admin/sessions/sess_0123456789abcdef/tokens
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     get,
     path = "/admin/sessions/{id}/tokens",
@@ -210,6 +280,17 @@ pub async fn list_tokens(
     Ok(Json(tokens))
 }
 
+/// Revoke a session API token.
+///
+/// Permanently deletes the specified token from the session so it can no longer
+/// authenticate requests. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /admin/sessions/sess_0123456789abcdef/tokens/tok_0123456789abcdef
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     delete,
     path = "/admin/sessions/{id}/tokens/{token_id}",
@@ -232,6 +313,26 @@ pub async fn revoke_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Partially update a session's configuration.
+///
+/// Validates any supplied `proxy_url` or `webhook_url`, applies patched fields to the
+/// persisted session, and refreshes the runtime slot record. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// PATCH /admin/sessions/sess_0123456789abcdef
+/// Authorization: Bearer <admin_secret>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "support-line-v2",
+///   "webhook_url": "https://example.com/webhooks/v2",
+///   "settings": {
+///     "auto_connect": true
+///   }
+/// }
+/// ```
 #[utoipa::path(
     patch,
     path = "/admin/sessions/{id}",
@@ -280,6 +381,25 @@ pub async fn update_session(
     Ok(Json(updated))
 }
 
+/// Add a proxy to the global proxy pool.
+///
+/// Parses and validates `url`, stores the proxy entry, and optionally runs a live
+/// connectivity check when `check_alive` is `true`. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// POST /admin/proxy-pool
+/// Authorization: Bearer <admin_secret>
+/// Content-Type: application/json
+///
+/// {
+///   "url": "socks5://127.0.0.1:1080",
+///   "label": "eu-west-1",
+///   "enabled": true,
+///   "check_alive": true
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/admin/proxy-pool",
@@ -316,6 +436,16 @@ pub async fn add_proxy(
     Ok((StatusCode::CREATED, Json(record)))
 }
 
+/// List all proxies in the global proxy pool.
+///
+/// Returns every `ProxyRecord` registered in the pool. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// GET /admin/proxy-pool
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     get,
     path = "/admin/proxy-pool",
@@ -330,6 +460,16 @@ pub async fn list_proxies(
     Ok(Json(proxies))
 }
 
+/// Remove a proxy from the global proxy pool.
+///
+/// Deletes the proxy record identified by `{id}`. Requires `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /admin/proxy-pool/prx_0123456789abcdef
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     delete,
     path = "/admin/proxy-pool/{id}",
@@ -349,6 +489,17 @@ pub async fn delete_proxy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Release any proxy assigned to a session.
+///
+/// Clears `proxy_url` on the session record and updates the runtime slot. Requires
+/// `AdminAuth`.
+///
+/// # Example
+///
+/// ```http
+/// POST /admin/sessions/sess_0123456789abcdef/proxy-pool/release
+/// Authorization: Bearer <admin_secret>
+/// ```
 #[utoipa::path(
     post,
     path = "/admin/sessions/{id}/proxy-pool/release",

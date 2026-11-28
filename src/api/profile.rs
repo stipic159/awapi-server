@@ -15,6 +15,16 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::Scope;
 
+/// Get the authenticated session's own WhatsApp profile summary.
+///
+/// Requires `SessionAuth` (`session:read` scope). Works even when the WhatsApp socket is disconnected (returns `push_name: null` if offline).
+///
+/// # Example
+///
+/// ```http
+/// GET /user/profile/me
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/user/profile/me",
@@ -42,6 +52,21 @@ pub async fn get_own_profile(
     }))
 }
 
+/// Update the WhatsApp account's display push name.
+///
+/// Requires `SessionAuth` (`profile:manage` scope) and an active WhatsApp connection. Rejects empty names with `400 Bad Request`.
+///
+/// # Example
+///
+/// ```http
+/// PUT /user/profile/name
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "name": "Support Bot"
+/// }
+/// ```
 #[utoipa::path(
     put,
     path = "/user/profile/name",
@@ -69,6 +94,23 @@ pub async fn set_profile_name(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Update or clear the WhatsApp account's "About" text status.
+///
+/// Requires `SessionAuth` (`profile:manage` scope). If `text` is omitted or blank, clears the current status; otherwise sets `text`, optional `emoji`, and optional `expires_in_seconds`.
+///
+/// # Example
+///
+/// ```http
+/// PUT /user/profile/status
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "text": "Available for support",
+///   "emoji": "💬",
+///   "expires_in_seconds": 86400
+/// }
+/// ```
 #[utoipa::path(
     put,
     path = "/user/profile/status",
@@ -107,6 +149,21 @@ pub async fn set_profile_status(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Upload and set a new profile picture for the WhatsApp account.
+///
+/// Requires `SessionAuth` (`profile:manage` scope). Accepts either `base64` image bytes or a `url` to fetch.
+///
+/// # Example
+///
+/// ```http
+/// PUT /user/profile/picture
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "url": "https://example.com/avatar.jpg"
+/// }
+/// ```
 #[utoipa::path(
     put,
     path = "/user/profile/picture",
@@ -149,6 +206,16 @@ pub async fn set_profile_picture(
     }))
 }
 
+/// Remove the WhatsApp account's current profile picture.
+///
+/// Requires `SessionAuth` (`profile:manage` scope) and an active WhatsApp connection.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /user/profile/picture
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     delete,
     path = "/user/profile/picture",

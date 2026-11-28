@@ -16,7 +16,20 @@ use crate::store::Scope;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Upgrades to a WebSocket stream delivering `AwapiEvent` JSON frames for the authenticated session.
+/// Upgrade to a WebSocket stream delivering `AwapiEvent` JSON frames for the authenticated session.
+///
+/// Requires `SessionAuth` with `session:read` or `messages:read` scope.
+/// `SessionStatus` and `Lagged` events are always delivered; message/chat events require `messages:read` and are filtered by token JID ACLs.
+/// Sends WebSocket ping heartbeats every 20 seconds.
+///
+/// # Example
+///
+/// ```http
+/// GET /ws
+/// Authorization: Bearer <session_token>
+/// Upgrade: websocket
+/// Connection: Upgrade
+/// ```
 pub async fn ws_handler(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,

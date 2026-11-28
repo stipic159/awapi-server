@@ -19,6 +19,17 @@ use crate::store::{
     S3Config, Scope, SessionPatch, SessionSettings, SessionSettingsPatch, SessionTokenRecord,
 };
 
+/// Get the current runtime status of the session.
+///
+/// Returns connection state, pairing info, and runtime metadata for the authenticated
+/// session. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/status
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/status",
@@ -38,6 +49,17 @@ pub async fn status(
     Ok(Json(status))
 }
 
+/// Connect or resume the WhatsApp session.
+///
+/// Starts the session runtime loop if not already connected and returns the resulting
+/// `SessionRuntimeStatus`. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// POST /session/connect
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/session/connect",
@@ -57,6 +79,17 @@ pub async fn connect(
     Ok(Json(status))
 }
 
+/// Disconnect the active WhatsApp session.
+///
+/// Closes the live connection without unpairing device credentials so the session can
+/// reconnect later. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// POST /session/disconnect
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/session/disconnect",
@@ -76,6 +109,17 @@ pub async fn disconnect(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Fetch the current QR code for session pairing.
+///
+/// Returns the session state and active QR payload when the session is awaiting QR scan.
+/// Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/qr
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/qr",
@@ -99,6 +143,17 @@ pub async fn qr(
     }))
 }
 
+/// Inspect the authenticated session token.
+///
+/// Returns metadata, granted scopes, JID ACLs, and rate-limit settings for the caller's
+/// bearer token. Requires a valid `SessionAuth` token.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/tokens/me
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/tokens/me",
@@ -112,6 +167,17 @@ pub async fn token_me(auth: SessionAuth) -> Json<SessionTokenRecord> {
     Json(auth.token)
 }
 
+/// Log out and unpair the WhatsApp session.
+///
+/// Disconnects and clears stored WhatsApp device pairing credentials, requiring a new QR
+/// or phone-number pair before reconnecting. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// POST /session/logout
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/session/logout",
@@ -130,6 +196,22 @@ pub async fn logout(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Request a phone-number pairing code for the session.
+///
+/// Initiates phone-number linking for `phone_number` and returns the generated pairing
+/// code. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// POST /session/pair
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "phone_number": "15551234567"
+/// }
+/// ```
 #[utoipa::path(
     post,
     path = "/session/pair",
@@ -156,6 +238,17 @@ pub async fn pair(
     }))
 }
 
+/// Get the session's webhook configuration.
+///
+/// Returns the configured `webhook_url`, whether a `webhook_secret` is set, and the
+/// subscribed `webhook_events`. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/webhook
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/webhook",
@@ -179,6 +272,24 @@ pub async fn get_webhook(
     }))
 }
 
+/// Update the session's webhook configuration.
+///
+/// Validates `webhook_url` (if non-empty), persists the updated URL, optional secret, and
+/// event filters, and refreshes the runtime slot. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// PUT /session/webhook
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "webhook_url": "https://example.com/webhooks/awapi",
+///   "webhook_secret": "whsec_example",
+///   "webhook_events": ["message", "receipt"]
+/// }
+/// ```
 #[utoipa::path(
     put,
     path = "/session/webhook",
@@ -217,6 +328,22 @@ pub async fn update_webhook(
     }))
 }
 
+/// Update the session's outbound proxy URL.
+///
+/// Validates `proxy_url` (if non-empty), saves it on the session, and refreshes the
+/// runtime slot (takes effect on the next connect). Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// PUT /session/proxy
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "proxy_url": "socks5://127.0.0.1:1080"
+/// }
+/// ```
 #[utoipa::path(
     put,
     path = "/session/proxy",
@@ -249,6 +376,17 @@ pub async fn update_proxy(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Get the session's S3/MinIO storage configuration.
+///
+/// Returns the configured S3 endpoint, bucket, region, and `secret_key_set` flag without
+/// exposing the secret key. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/s3/config
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/s3/config",
@@ -268,6 +406,28 @@ pub async fn get_s3_config(
     Ok(Json(s3_to_response(session.s3_config)))
 }
 
+/// Create or replace the session's S3/MinIO storage configuration.
+///
+/// Validates `endpoint`, persists the S3 credentials and bucket settings, and refreshes
+/// the runtime slot. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// PUT /session/s3/config
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "endpoint": "https://s3.example.com",
+///   "bucket": "awapi-media",
+///   "region": "us-east-1",
+///   "access_key": "AKIAEXAMPLE",
+///   "secret_key": "secret-example",
+///   "public_url_prefix": "https://cdn.example.com/awapi-media",
+///   "enabled": true
+/// }
+/// ```
 #[utoipa::path(
     put,
     path = "/session/s3/config",
@@ -305,6 +465,17 @@ pub async fn update_s3_config(
     Ok(Json(s3_to_response(updated.s3_config)))
 }
 
+/// Clear the session's S3/MinIO storage configuration.
+///
+/// Removes the stored S3 configuration from the session and refreshes the runtime slot.
+/// Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// DELETE /session/s3/config
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     delete,
     path = "/session/s3/config",
@@ -330,6 +501,17 @@ pub async fn delete_s3_config(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Test connectivity to the session's configured S3/MinIO bucket.
+///
+/// Runs a connection check against the stored S3 configuration and returns `400` if S3 is
+/// not configured for the session. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// POST /session/s3/test
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     post,
     path = "/session/s3/test",
@@ -353,6 +535,17 @@ pub async fn test_s3_config(
     Ok(Json(S3TestResponse { success, message }))
 }
 
+/// Get the session's capability and engine settings.
+///
+/// Returns the current `SessionSettings` flags controlling permissions, event emission,
+/// and sync behavior. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/settings
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/settings",
@@ -372,6 +565,24 @@ pub async fn get_settings(
     Ok(Json(session.settings))
 }
 
+/// Partially update the session's capability and engine settings.
+///
+/// Applies the provided `SessionSettingsPatch` fields to the session, refreshes the
+/// runtime slot, and returns the updated `SessionSettings`. Requires `session:manage` scope.
+///
+/// # Example
+///
+/// ```http
+/// PATCH /session/settings
+/// Authorization: Bearer <session_token>
+/// Content-Type: application/json
+///
+/// {
+///   "auto_connect": true,
+///   "always_online": false,
+///   "auto_reject_calls": true
+/// }
+/// ```
 #[utoipa::path(
     patch,
     path = "/session/settings",
@@ -399,6 +610,17 @@ pub async fn update_settings(
     Ok(Json(updated.settings))
 }
 
+/// Fetch new-chat message capping quota information.
+///
+/// Queries the connected WhatsApp client for new-chat message capping limits and returns
+/// the raw payload. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/capping
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/capping",
@@ -422,6 +644,17 @@ pub async fn get_capping(
     Ok(Json(AccountCappingResponse { raw }))
 }
 
+/// Fetch account reachout timelock state.
+///
+/// Queries the connected WhatsApp client for the account's reachout timelock status and
+/// returns the raw payload. Requires `session:read` scope.
+///
+/// # Example
+///
+/// ```http
+/// GET /session/timelock
+/// Authorization: Bearer <session_token>
+/// ```
 #[utoipa::path(
     get,
     path = "/session/timelock",
