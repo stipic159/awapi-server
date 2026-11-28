@@ -797,4 +797,149 @@ mod tests {
         assert!(metrics_text.contains("awapi_sessions_total"));
         assert!(metrics_text.contains("awapi_webhook_events_total"));
     }
+
+    #[tokio::test]
+    async fn v0_3_0_read_cache_presence_and_validation_routes() {
+        let (app, _dir) = test_app().await;
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/sessions")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"Test v0.3","auto_connect":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&created_bytes).unwrap();
+        let token = created["initial_token"].as_str().unwrap().to_string();
+        let auth_hdr = format!("Bearer {token}");
+
+        // Read-cache routes return empty arrays (or 404 for missing message) without live WA socket
+        for uri in [
+            "/chat/list",
+            "/chat/79991234567@s.whatsapp.net/messages",
+            "/labels",
+            "/labels/chats/79991234567@s.whatsapp.net",
+            "/labels/lbl_1/chats",
+            "/user/presence",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("Authorization", &auth_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {uri} failed");
+        }
+
+        let missing_msg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/chat/79991234567@s.whatsapp.net/messages/NO_SUCH_ID")
+                    .header("Authorization", &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_msg.status(), StatusCode::NOT_FOUND);
+
+        // Profile summary works even when disconnected
+        let profile_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/user/profile/me")
+                    .header("Authorization", &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(profile_resp.status(), StatusCode::OK);
+
+        // Input validation checks (400 Bad Request) before touching WA socket
+        let bad_channel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/channel/79991234567@s.whatsapp.net")
+                    .header("Authorization", &auth_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_channel.status(), StatusCode::BAD_REQUEST);
+
+        let bad_pic = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/user/profile/picture")
+                    .header("Authorization", &auth_hdr)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_pic.status(), StatusCode::BAD_REQUEST);
+
+        // Scoped token enforcement (403 Forbidden when scope is missing)
+        let session_id = created["session"]["id"].as_str().unwrap();
+        let ro_tok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/sessions/{session_id}/tokens"))
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"ro","scopes":["session:read"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro_tok_resp.status(), StatusCode::CREATED);
+        let ro_bytes = to_bytes(ro_tok_resp.into_body(), 1024 * 1024).await.unwrap();
+        let ro_json: serde_json::Value = serde_json::from_slice(&ro_bytes).unwrap();
+        let ro_hdr = format!("Bearer {}", ro_json["token"].as_str().unwrap());
+
+        for (method, uri, body) in [
+            ("GET", "/chat/list", ""),
+            ("GET", "/labels", ""),
+            ("GET", "/channel/list", ""),
+            ("PUT", "/user/profile/name", r#"{"name":"X"}"#),
+            ("POST", "/status/text", r#"{"text":"hi"}"#),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", &ro_hdr);
+            if !body.is_empty() {
+                req = req.header("Content-Type", "application/json");
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri} should be 403");
+        }
+    }
 }
