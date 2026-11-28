@@ -1,0 +1,588 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use diesel::connection::SimpleConnection;
+use diesel::prelude::*;
+use diesel::result::{DatabaseErrorKind, Error as DieselError};
+use diesel::sql_types::{BigInt, Nullable, Text};
+use diesel::sqlite::SqliteConnection;
+
+use super::{
+    CreateSessionInput, CreateTokenInput, Scope, SessionRecord, SessionStore, SessionTokenRecord,
+    StoreError, TokenStore,
+};
+
+/// SQLite-backed control-plane repository for sessions and scoped API tokens.
+#[derive(Clone)]
+pub struct SqliteControlStore {
+    conn: Arc<Mutex<SqliteConnection>>,
+}
+
+impl SqliteControlStore {
+    /// Opens (or creates) the SQLite database at `db_path` and runs schema migrations.
+    pub async fn open(db_path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = db_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| StoreError::Backend(format!("create data dir failed: {e}")))?;
+        }
+
+        let path_str = db_path.to_string_lossy().to_string();
+        let conn = tokio::task::spawn_blocking(move || -> Result<SqliteConnection, StoreError> {
+            let mut conn = SqliteConnection::establish(&path_str)
+                .map_err(|e| StoreError::Backend(format!("sqlite connect failed: {e}")))?;
+            conn.batch_execute(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA foreign_keys = ON;
+                ",
+            )
+            .map_err(map_diesel_err)?;
+            migrate(&mut conn)?;
+            Ok(conn)
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("sqlite init join failed: {e}")))??;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    async fn run_blocking<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut SqliteConnection) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| StoreError::Backend("sqlite mutex poisoned".into()))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| StoreError::Backend(format!("sqlite task join failed: {e}")))?
+    }
+}
+
+fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    conn.batch_execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            phone_jid TEXT,
+            proxy_url TEXT,
+            webhook_url TEXT,
+            webhook_secret TEXT,
+            webhook_events_json TEXT NOT NULL DEFAULT '[]',
+            emit_offline_history INTEGER NOT NULL DEFAULT 0,
+            ignore_from_me INTEGER NOT NULL DEFAULT 1,
+            auto_connect INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_tokens (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            token_prefix TEXT NOT NULL,
+            scopes_json TEXT NOT NULL,
+            allowed_jids_json TEXT,
+            denied_jids_json TEXT,
+            rate_limit_per_min INTEGER,
+            expires_at TEXT,
+            revoked_at TEXT,
+            last_used_at TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_session_tokens_hash ON session_tokens(token_hash);
+        "#,
+    )
+    .map_err(map_diesel_err)
+}
+
+#[derive(QueryableByName)]
+struct SessionRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    phone_jid: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    proxy_url: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    webhook_url: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    webhook_secret: Option<String>,
+    #[diesel(sql_type = Text)]
+    webhook_events_json: String,
+    #[diesel(sql_type = BigInt)]
+    emit_offline_history: i64,
+    #[diesel(sql_type = BigInt)]
+    ignore_from_me: i64,
+    #[diesel(sql_type = BigInt)]
+    auto_connect: i64,
+    #[diesel(sql_type = Text)]
+    created_at: String,
+    #[diesel(sql_type = Text)]
+    updated_at: String,
+}
+
+impl TryFrom<SessionRow> for SessionRecord {
+    type Error = StoreError;
+
+    fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
+        let webhook_events: Vec<String> = serde_json::from_str(&row.webhook_events_json)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Self {
+            id: row.id,
+            name: row.name,
+            phone_jid: row.phone_jid,
+            proxy_url: row.proxy_url,
+            webhook_url: row.webhook_url,
+            webhook_secret: row.webhook_secret,
+            webhook_events,
+            emit_offline_history: row.emit_offline_history != 0,
+            ignore_from_me: row.ignore_from_me != 0,
+            auto_connect: row.auto_connect != 0,
+            created_at: parse_rfc3339(&row.created_at)?,
+            updated_at: parse_rfc3339(&row.updated_at)?,
+        })
+    }
+}
+
+#[derive(QueryableByName)]
+struct TokenRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Text)]
+    session_id: String,
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Text)]
+    token_hash: String,
+    #[diesel(sql_type = Text)]
+    token_prefix: String,
+    #[diesel(sql_type = Text)]
+    scopes_json: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    allowed_jids_json: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    denied_jids_json: Option<String>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    rate_limit_per_min: Option<i64>,
+    #[diesel(sql_type = Nullable<Text>)]
+    expires_at: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    revoked_at: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_used_at: Option<String>,
+    #[diesel(sql_type = Text)]
+    created_at: String,
+}
+
+impl TryFrom<TokenRow> for SessionTokenRecord {
+    type Error = StoreError;
+
+    fn try_from(row: TokenRow) -> Result<Self, Self::Error> {
+        let scopes: Vec<Scope> =
+            serde_json::from_str(&row.scopes_json).map_err(|e| StoreError::Backend(e.to_string()))?;
+        let allowed_jids = row
+            .allowed_jids_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let denied_jids = row
+            .denied_jids_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        Ok(Self {
+            id: row.id,
+            session_id: row.session_id,
+            name: row.name,
+            token_hash: row.token_hash,
+            token_prefix: row.token_prefix,
+            scopes,
+            allowed_jids,
+            denied_jids,
+            rate_limit_per_min: row.rate_limit_per_min.map(|v| v as u32),
+            expires_at: row.expires_at.as_deref().map(parse_rfc3339).transpose()?,
+            revoked_at: row.revoked_at.as_deref().map(parse_rfc3339).transpose()?,
+            last_used_at: row.last_used_at.as_deref().map(parse_rfc3339).transpose()?,
+            created_at: parse_rfc3339(&row.created_at)?,
+        })
+    }
+}
+
+#[async_trait]
+impl SessionStore for SqliteControlStore {
+    async fn create_session(&self, input: CreateSessionInput) -> Result<SessionRecord, StoreError> {
+        let now = Utc::now();
+        let webhook_events_json = serde_json::to_string(&input.webhook_events)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        let record = SessionRecord {
+            id: input.id.clone(),
+            name: input.name.clone(),
+            phone_jid: None,
+            proxy_url: input.proxy_url.clone(),
+            webhook_url: input.webhook_url.clone(),
+            webhook_secret: input.webhook_secret.clone(),
+            webhook_events: input.webhook_events,
+            emit_offline_history: input.emit_offline_history,
+            ignore_from_me: input.ignore_from_me,
+            auto_connect: input.auto_connect,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let now_str = now.to_rfc3339();
+        self.run_blocking(move |conn| {
+            diesel::sql_query(
+                r#"
+                INSERT INTO sessions (
+                    id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
+                    webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
+                    created_at, updated_at
+                )
+                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "#,
+            )
+            .bind::<Text, _>(&input.id)
+            .bind::<Text, _>(&input.name)
+            .bind::<Nullable<Text>, _>(&input.proxy_url)
+            .bind::<Nullable<Text>, _>(&input.webhook_url)
+            .bind::<Nullable<Text>, _>(&input.webhook_secret)
+            .bind::<Text, _>(&webhook_events_json)
+            .bind::<BigInt, _>(input.emit_offline_history as i64)
+            .bind::<BigInt, _>(input.ignore_from_me as i64)
+            .bind::<BigInt, _>(input.auto_connect as i64)
+            .bind::<Text, _>(&now_str)
+            .bind::<Text, _>(&now_str)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(record)
+    }
+
+    async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, StoreError> {
+        let id = id.to_string();
+        self.run_blocking(move |conn| {
+            let row = diesel::sql_query(
+                r#"
+                SELECT id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
+                       webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
+                       created_at, updated_at
+                FROM sessions
+                WHERE id = ?1
+                "#,
+            )
+            .bind::<Text, _>(&id)
+            .get_result::<SessionRow>(conn)
+            .optional()
+            .map_err(map_diesel_err)?;
+            row.map(SessionRecord::try_from).transpose()
+        })
+        .await
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionRecord>, StoreError> {
+        self.run_blocking(|conn| {
+            let rows = diesel::sql_query(
+                r#"
+                SELECT id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
+                       webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
+                       created_at, updated_at
+                FROM sessions
+                ORDER BY created_at ASC
+                "#,
+            )
+            .load::<SessionRow>(conn)
+            .map_err(map_diesel_err)?;
+            rows.into_iter().map(SessionRecord::try_from).collect()
+        })
+        .await
+    }
+
+    async fn update_session_phone_jid(
+        &self,
+        id: &str,
+        phone_jid: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let id = id.to_string();
+        let phone_jid = phone_jid.map(ToString::to_string);
+        let now = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            let changed = diesel::sql_query(
+                "UPDATE sessions SET phone_jid = ?1, updated_at = ?2 WHERE id = ?3",
+            )
+            .bind::<Nullable<Text>, _>(&phone_jid)
+            .bind::<Text, _>(&now)
+            .bind::<Text, _>(&id)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("session '{id}'")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_session(&self, id: &str) -> Result<(), StoreError> {
+        let id = id.to_string();
+        self.run_blocking(move |conn| {
+            let changed = diesel::sql_query("DELETE FROM sessions WHERE id = ?1")
+                .bind::<Text, _>(&id)
+                .execute(conn)
+                .map_err(map_diesel_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("session '{id}'")));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl TokenStore for SqliteControlStore {
+    async fn create_token(&self, input: CreateTokenInput) -> Result<SessionTokenRecord, StoreError> {
+        let now = Utc::now();
+        let scopes_json =
+            serde_json::to_string(&input.scopes).map_err(|e| StoreError::Backend(e.to_string()))?;
+        let allowed_jids_json = input
+            .allowed_jids
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let denied_jids_json = input
+            .denied_jids
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        let record = SessionTokenRecord {
+            id: input.id.clone(),
+            session_id: input.session_id.clone(),
+            name: input.name.clone(),
+            token_hash: input.token_hash.clone(),
+            token_prefix: input.token_prefix.clone(),
+            scopes: input.scopes,
+            allowed_jids: input.allowed_jids,
+            denied_jids: input.denied_jids,
+            rate_limit_per_min: input.rate_limit_per_min,
+            expires_at: input.expires_at,
+            revoked_at: None,
+            last_used_at: None,
+            created_at: now,
+        };
+
+        let expires_str = input.expires_at.map(|dt| dt.to_rfc3339());
+        let created_str = now.to_rfc3339();
+        let rate_limit = input.rate_limit_per_min.map(|v| v as i64);
+
+        self.run_blocking(move |conn| {
+            diesel::sql_query(
+                r#"
+                INSERT INTO session_tokens (
+                    id, session_id, name, token_hash, token_prefix, scopes_json,
+                    allowed_jids_json, denied_jids_json, rate_limit_per_min,
+                    expires_at, revoked_at, last_used_at, created_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, ?11)
+                "#,
+            )
+            .bind::<Text, _>(&input.id)
+            .bind::<Text, _>(&input.session_id)
+            .bind::<Text, _>(&input.name)
+            .bind::<Text, _>(&input.token_hash)
+            .bind::<Text, _>(&input.token_prefix)
+            .bind::<Text, _>(&scopes_json)
+            .bind::<Nullable<Text>, _>(&allowed_jids_json)
+            .bind::<Nullable<Text>, _>(&denied_jids_json)
+            .bind::<Nullable<BigInt>, _>(rate_limit)
+            .bind::<Nullable<Text>, _>(&expires_str)
+            .bind::<Text, _>(&created_str)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(record)
+    }
+
+    async fn find_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionTokenRecord>, StoreError> {
+        let token_hash = token_hash.to_string();
+        self.run_blocking(move |conn| {
+            let row = diesel::sql_query(
+                r#"
+                SELECT id, session_id, name, token_hash, token_prefix, scopes_json,
+                       allowed_jids_json, denied_jids_json, rate_limit_per_min,
+                       expires_at, revoked_at, last_used_at, created_at
+                FROM session_tokens
+                WHERE token_hash = ?1
+                "#,
+            )
+            .bind::<Text, _>(&token_hash)
+            .get_result::<TokenRow>(conn)
+            .optional()
+            .map_err(map_diesel_err)?;
+            row.map(SessionTokenRecord::try_from).transpose()
+        })
+        .await
+    }
+
+    async fn list_tokens(&self, session_id: &str) -> Result<Vec<SessionTokenRecord>, StoreError> {
+        let session_id = session_id.to_string();
+        self.run_blocking(move |conn| {
+            let rows = diesel::sql_query(
+                r#"
+                SELECT id, session_id, name, token_hash, token_prefix, scopes_json,
+                       allowed_jids_json, denied_jids_json, rate_limit_per_min,
+                       expires_at, revoked_at, last_used_at, created_at
+                FROM session_tokens
+                WHERE session_id = ?1
+                ORDER BY created_at ASC
+                "#,
+            )
+            .bind::<Text, _>(&session_id)
+            .load::<TokenRow>(conn)
+            .map_err(map_diesel_err)?;
+            rows.into_iter().map(SessionTokenRecord::try_from).collect()
+        })
+        .await
+    }
+
+    async fn revoke_token(&self, session_id: &str, token_id: &str) -> Result<(), StoreError> {
+        let session_id = session_id.to_string();
+        let token_id = token_id.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            let changed = diesel::sql_query(
+                "UPDATE session_tokens SET revoked_at = ?1 WHERE id = ?2 AND session_id = ?3 AND revoked_at IS NULL",
+            )
+            .bind::<Text, _>(&now)
+            .bind::<Text, _>(&token_id)
+            .bind::<Text, _>(&session_id)
+            .execute(conn)
+            .map_err(map_diesel_err)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!(
+                    "active token '{token_id}' in session '{session_id}'"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn touch_token_last_used(&self, token_id: &str) -> Result<(), StoreError> {
+        let token_id = token_id.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            diesel::sql_query("UPDATE session_tokens SET last_used_at = ?1 WHERE id = ?2")
+                .bind::<Text, _>(&now)
+                .bind::<Text, _>(&token_id)
+                .execute(conn)
+                .map_err(map_diesel_err)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>, StoreError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| StoreError::Backend(format!("invalid timestamp '{s}': {e}")))
+}
+
+fn map_diesel_err(err: DieselError) -> StoreError {
+    if let DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, info) = &err {
+        return StoreError::AlreadyExists(info.message().to_string());
+    }
+    StoreError::Backend(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn session_and_token_crud_lifecycle() {
+        let dir = tempdir().unwrap();
+        let store = SqliteControlStore::open(&dir.path().join("awapi.db"))
+            .await
+            .unwrap();
+
+        let session = store
+            .create_session(CreateSessionInput {
+                id: "sess_1".into(),
+                name: "Support Bot".into(),
+                proxy_url: None,
+                webhook_url: None,
+                webhook_secret: None,
+                webhook_events: vec!["message".into()],
+                emit_offline_history: false,
+                ignore_from_me: true,
+                auto_connect: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(session.id, "sess_1");
+        assert_eq!(store.list_sessions().await.unwrap().len(), 1);
+
+        let token = store
+            .create_token(CreateTokenInput {
+                id: "tok_1".into(),
+                session_id: "sess_1".into(),
+                name: "sender".into(),
+                token_hash: "abc123hash".into(),
+                token_prefix: "aw_tok_a".into(),
+                scopes: vec![Scope::MessagesSend],
+                allowed_jids: Some(vec!["123@s.whatsapp.net".into()]),
+                denied_jids: None,
+                rate_limit_per_min: Some(60),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(token.has_scope(&Scope::MessagesSend));
+        assert!(!token.has_scope(&Scope::SessionManage));
+        assert!(token.allows_jid("123@s.whatsapp.net"));
+        assert!(!token.allows_jid("999@s.whatsapp.net"));
+
+        let found = store.find_token_by_hash("abc123hash").await.unwrap().unwrap();
+        assert_eq!(found.id, "tok_1");
+
+        store.revoke_token("sess_1", "tok_1").await.unwrap();
+        let revoked = store.find_token_by_hash("abc123hash").await.unwrap().unwrap();
+        assert!(!revoked.is_active(Utc::now()));
+    }
+}

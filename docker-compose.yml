@@ -1,0 +1,19 @@
+services:
+  awapi-server:
+    build:
+      context: ../..
+      dockerfile: awapi/awapi-server/Dockerfile
+    container_name: awapi-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      AWAPI_ADDR: 0.0.0.0:8080
+      AWAPI_DATA_DIR: /data
+    volumes:
+      - awapi_data:/data
+
+volumes:
+  awapi_data:

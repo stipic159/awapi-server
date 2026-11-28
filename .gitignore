@@ -1,0 +1,15 @@
+# Rust build artifacts
+**/target/
+
+# Local environment & runtime data
+**/.env
+**/data/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
