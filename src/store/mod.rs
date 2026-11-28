@@ -49,6 +49,8 @@ pub enum Scope {
     ContactsManage,
     #[serde(rename = "calls:manage")]
     CallsManage,
+    #[serde(rename = "labels:manage")]
+    LabelsManage,
 }
 
 impl Scope {
@@ -82,6 +84,165 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
+/// Per-session capability permissions and engine behavior settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct SessionSettings {
+    // --- Session-level Capabilities / Permissions ---
+    /// Allow sending messages, media, reactions, edits, deletes, polls, locations, contacts, presence, and read receipts.
+    #[serde(default = "default_true")]
+    pub allow_send_messages: bool,
+    /// Allow creating and managing groups.
+    #[serde(default = "default_true")]
+    pub allow_groups_manage: bool,
+    /// Allow blocking/unblocking contacts.
+    #[serde(default = "default_true")]
+    pub allow_contacts_manage: bool,
+    /// Process and emit incoming messages (text, media, voice, reactions, edits, deletes) to WS/Webhook.
+    #[serde(default = "default_true")]
+    pub process_incoming_messages: bool,
+    /// Process and emit WhatsApp Stories/Statuses (`status@broadcast`) to WS/Webhook.
+    #[serde(default = "default_true")]
+    pub process_stories: bool,
+    /// Process and emit delivery/read/played receipts.
+    #[serde(default = "default_true")]
+    pub process_receipts: bool,
+    /// Process and emit typing/recording/paused chat presence.
+    #[serde(default = "default_true")]
+    pub process_presence: bool,
+    /// Process incoming call events and allow rejecting calls.
+    #[serde(default = "default_true")]
+    pub process_calls: bool,
+
+    // --- Engine & Sync Behavior ---
+    /// Auto-download and process WhatsApp HistorySync blobs on connect (takes effect on next connect).
+    #[serde(default = "default_false")]
+    pub sync_history: bool,
+    /// Emit messages/receipts/calls received while offline before `OfflineSyncCompleted`.
+    #[serde(default = "default_false")]
+    pub emit_offline_history: bool,
+    /// Ignore incoming events sent from own account (`is_from_me == true`).
+    #[serde(default = "default_true")]
+    pub ignore_from_me: bool,
+    /// Ignore messages/events from group chats (`@g.us`).
+    #[serde(default = "default_false")]
+    pub ignore_groups: bool,
+    /// Ignore messages/events from broadcasts and channels/newsletters (`@broadcast` except stories, `@newsletter`).
+    #[serde(default = "default_false")]
+    pub ignore_broadcasts: bool,
+    /// Automatically connect this session when `awapi-server` starts.
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    /// Automatically announce `available` (Online) presence on connect (takes effect on next connect).
+    #[serde(default = "default_true")]
+    pub always_online: bool,
+    /// Automatically reject incoming call offers.
+    #[serde(default = "default_false")]
+    pub auto_reject_calls: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            allow_send_messages: true,
+            allow_groups_manage: true,
+            allow_contacts_manage: true,
+            process_incoming_messages: true,
+            process_stories: true,
+            process_receipts: true,
+            process_presence: true,
+            process_calls: true,
+            sync_history: false,
+            emit_offline_history: false,
+            ignore_from_me: true,
+            ignore_groups: false,
+            ignore_broadcasts: false,
+            auto_connect: true,
+            always_online: true,
+            auto_reject_calls: false,
+        }
+    }
+}
+
+/// Partial update payload for `SessionSettings`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct SessionSettingsPatch {
+    pub allow_send_messages: Option<bool>,
+    pub allow_groups_manage: Option<bool>,
+    pub allow_contacts_manage: Option<bool>,
+    pub process_incoming_messages: Option<bool>,
+    pub process_stories: Option<bool>,
+    pub process_receipts: Option<bool>,
+    pub process_presence: Option<bool>,
+    pub process_calls: Option<bool>,
+    pub sync_history: Option<bool>,
+    pub emit_offline_history: Option<bool>,
+    pub ignore_from_me: Option<bool>,
+    pub ignore_groups: Option<bool>,
+    pub ignore_broadcasts: Option<bool>,
+    pub auto_connect: Option<bool>,
+    pub always_online: Option<bool>,
+    pub auto_reject_calls: Option<bool>,
+}
+
+impl SessionSettingsPatch {
+    /// Applies any present fields in this patch onto `target`.
+    pub fn apply_to(&self, target: &mut SessionSettings) {
+        if let Some(v) = self.allow_send_messages {
+            target.allow_send_messages = v;
+        }
+        if let Some(v) = self.allow_groups_manage {
+            target.allow_groups_manage = v;
+        }
+        if let Some(v) = self.allow_contacts_manage {
+            target.allow_contacts_manage = v;
+        }
+        if let Some(v) = self.process_incoming_messages {
+            target.process_incoming_messages = v;
+        }
+        if let Some(v) = self.process_stories {
+            target.process_stories = v;
+        }
+        if let Some(v) = self.process_receipts {
+            target.process_receipts = v;
+        }
+        if let Some(v) = self.process_presence {
+            target.process_presence = v;
+        }
+        if let Some(v) = self.process_calls {
+            target.process_calls = v;
+        }
+        if let Some(v) = self.sync_history {
+            target.sync_history = v;
+        }
+        if let Some(v) = self.emit_offline_history {
+            target.emit_offline_history = v;
+        }
+        if let Some(v) = self.ignore_from_me {
+            target.ignore_from_me = v;
+        }
+        if let Some(v) = self.ignore_groups {
+            target.ignore_groups = v;
+        }
+        if let Some(v) = self.ignore_broadcasts {
+            target.ignore_broadcasts = v;
+        }
+        if let Some(v) = self.auto_connect {
+            target.auto_connect = v;
+        }
+        if let Some(v) = self.always_online {
+            target.always_online = v;
+        }
+        if let Some(v) = self.auto_reject_calls {
+            target.auto_reject_calls = v;
+        }
+    }
+}
+
 /// Persisted WhatsApp session configuration and metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SessionRecord {
@@ -92,9 +253,7 @@ pub struct SessionRecord {
     pub webhook_url: Option<String>,
     pub webhook_secret: Option<String>,
     pub webhook_events: Vec<String>,
-    pub emit_offline_history: bool,
-    pub ignore_from_me: bool,
-    pub auto_connect: bool,
+    pub settings: SessionSettings,
     pub s3_config: Option<S3Config>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -108,9 +267,7 @@ pub struct SessionPatch {
     pub webhook_url: Option<Option<String>>,
     pub webhook_secret: Option<Option<String>>,
     pub webhook_events: Option<Vec<String>>,
-    pub emit_offline_history: Option<bool>,
-    pub ignore_from_me: Option<bool>,
-    pub auto_connect: Option<bool>,
+    pub settings: Option<SessionSettingsPatch>,
     pub s3_config: Option<Option<S3Config>>,
 }
 
@@ -123,9 +280,7 @@ pub struct CreateSessionInput {
     pub webhook_url: Option<String>,
     pub webhook_secret: Option<String>,
     pub webhook_events: Vec<String>,
-    pub emit_offline_history: bool,
-    pub ignore_from_me: bool,
-    pub auto_connect: bool,
+    pub settings: SessionSettings,
 }
 
 /// Persisted scoped API token record (token secret is stored only as SHA-256 hex).

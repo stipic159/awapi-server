@@ -3,6 +3,7 @@ pub mod call;
 pub mod chat;
 pub mod dto;
 pub mod group;
+pub mod labels;
 pub mod media;
 pub mod session;
 pub mod user;
@@ -52,6 +53,7 @@ impl Modify for SecurityAddon {
         admin::add_proxy,
         admin::list_proxies,
         admin::delete_proxy,
+        admin::release_session_proxy,
         session::status,
         session::connect,
         session::disconnect,
@@ -64,16 +66,28 @@ impl Modify for SecurityAddon {
         session::update_proxy,
         session::get_s3_config,
         session::update_s3_config,
+        session::delete_s3_config,
+        session::test_s3_config,
+        session::get_settings,
+        session::update_settings,
         chat::send_text,
         chat::react,
         chat::edit,
         chat::delete,
         chat::mark_read,
+        chat::mark_played,
         chat::presence,
         chat::send_poll,
         chat::poll_vote,
         chat::send_location,
         chat::send_contact,
+        chat::pin_message,
+        chat::pin_chat,
+        chat::star_message,
+        chat::mute_chat,
+        chat::unread_chat,
+        chat::send_template,
+        chat::send_carousel,
         media::send_media,
         media::download_media,
         group::create_group,
@@ -82,12 +96,30 @@ impl Modify for SecurityAddon {
         group::invite_link,
         group::update_participants,
         group::update_settings,
+        group::set_group_name,
+        group::set_group_photo,
+        group::remove_group_photo,
+        group::set_group_locked,
+        group::set_group_member_add_mode,
+        group::set_group_ephemeral,
+        group::get_request_participants,
+        group::update_request_participants,
+        group::set_group_join_approval_mode,
         user::check_users,
         user::user_info,
         user::get_avatar,
+        user::get_avatar_query,
+        user::get_privacy,
+        user::set_privacy,
+        user::presence_subscribe,
+        user::business_profile,
+        user::list_contacts,
         user::block_user,
         user::unblock_user,
         user::blocklist,
+        labels::edit_label,
+        labels::label_chat,
+        labels::label_message,
         call::reject_call,
     ),
     modifiers(&SecurityAddon),
@@ -132,6 +164,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(admin::add_proxy).get(admin::list_proxies),
         )
         .route("/admin/proxy-pool/{id}", delete(admin::delete_proxy))
+        .route(
+            "/admin/sessions/{id}/proxy-pool/release",
+            post(admin::release_session_proxy),
+        )
         .route("/session/status", get(session::status))
         .route("/session/connect", post(session::connect))
         .route("/session/disconnect", post(session::disconnect))
@@ -146,18 +182,33 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/session/proxy", put(session::update_proxy))
         .route(
             "/session/s3/config",
-            get(session::get_s3_config).put(session::update_s3_config),
+            get(session::get_s3_config)
+                .put(session::update_s3_config)
+                .delete(session::delete_s3_config),
+        )
+        .route("/session/s3/test", post(session::test_s3_config))
+        .route(
+            "/session/settings",
+            get(session::get_settings).patch(session::update_settings),
         )
         .route("/chat/send/text", post(chat::send_text))
         .route("/chat/react", post(chat::react))
         .route("/chat/edit", post(chat::edit))
         .route("/chat/delete", post(chat::delete))
         .route("/chat/markread", post(chat::mark_read))
+        .route("/chat/markplayed", post(chat::mark_played))
         .route("/chat/presence", post(chat::presence))
         .route("/chat/send/poll", post(chat::send_poll))
         .route("/chat/poll/vote", post(chat::poll_vote))
         .route("/chat/send/location", post(chat::send_location))
         .route("/chat/send/contact", post(chat::send_contact))
+        .route("/chat/pin", post(chat::pin_message))
+        .route("/chat/pinchat", post(chat::pin_chat))
+        .route("/chat/star", post(chat::star_message))
+        .route("/chat/mute", post(chat::mute_chat))
+        .route("/chat/unread", post(chat::unread_chat))
+        .route("/chat/send/template", post(chat::send_template))
+        .route("/chat/send/carousel", post(chat::send_carousel))
         .route("/media/send", post(media::send_media))
         .route("/media/download", post(media::download_media))
         .route("/group/create", post(group::create_group))
@@ -166,12 +217,44 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/group/{jid}/invitelink", get(group::invite_link))
         .route("/group/{jid}/participants", post(group::update_participants))
         .route("/group/{jid}/settings", patch(group::update_settings))
+        .route("/group/{jid}/name", post(group::set_group_name))
+        .route("/group/{jid}/photo", post(group::set_group_photo))
+        .route("/group/{jid}/photo/remove", post(group::remove_group_photo))
+        .route("/group/{jid}/locked", post(group::set_group_locked))
+        .route(
+            "/group/{jid}/memberaddmode",
+            post(group::set_group_member_add_mode),
+        )
+        .route("/group/{jid}/ephemeral", post(group::set_group_ephemeral))
+        .route(
+            "/group/{jid}/requestparticipants",
+            get(group::get_request_participants),
+        )
+        .route(
+            "/group/{jid}/updaterequestparticipants",
+            post(group::update_request_participants),
+        )
+        .route(
+            "/group/{jid}/joinapprovalmode",
+            post(group::set_group_join_approval_mode),
+        )
         .route("/user/check", post(user::check_users))
         .route("/user/info", post(user::user_info))
+        .route("/user/avatar", get(user::get_avatar_query))
         .route("/user/{jid}/avatar", get(user::get_avatar))
+        .route(
+            "/user/privacy",
+            get(user::get_privacy).post(user::set_privacy),
+        )
+        .route("/user/presence/subscribe", post(user::presence_subscribe))
+        .route("/user/business-profile", post(user::business_profile))
+        .route("/user/contacts", get(user::list_contacts))
         .route("/user/block", post(user::block_user))
         .route("/user/unblock", post(user::unblock_user))
         .route("/user/blocklist", get(user::blocklist))
+        .route("/labels/edit", post(labels::edit_label))
+        .route("/labels/chat", post(labels::label_chat))
+        .route("/labels/message", post(labels::label_message))
         .route("/call/reject", post(call::reject_call))
         .route("/ws", get(ws::ws_handler))
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
@@ -246,6 +329,33 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let paths = json["paths"].as_object().unwrap();
         assert!(paths.contains_key("/user/check"));
+        assert!(paths.contains_key("/user/avatar"));
+        assert!(paths.contains_key("/user/privacy"));
+        assert!(paths.contains_key("/user/business-profile"));
+        assert!(paths.contains_key("/user/presence/subscribe"));
+        assert!(paths.contains_key("/user/contacts"));
+        assert!(paths.contains_key("/chat/markplayed"));
+        assert!(paths.contains_key("/chat/pin"));
+        assert!(paths.contains_key("/chat/pinchat"));
+        assert!(paths.contains_key("/chat/star"));
+        assert!(paths.contains_key("/chat/mute"));
+        assert!(paths.contains_key("/chat/unread"));
+        assert!(paths.contains_key("/chat/send/template"));
+        assert!(paths.contains_key("/chat/send/carousel"));
+        assert!(paths.contains_key("/group/{jid}/name"));
+        assert!(paths.contains_key("/group/{jid}/photo"));
+        assert!(paths.contains_key("/group/{jid}/photo/remove"));
+        assert!(paths.contains_key("/group/{jid}/locked"));
+        assert!(paths.contains_key("/group/{jid}/memberaddmode"));
+        assert!(paths.contains_key("/group/{jid}/ephemeral"));
+        assert!(paths.contains_key("/group/{jid}/requestparticipants"));
+        assert!(paths.contains_key("/group/{jid}/updaterequestparticipants"));
+        assert!(paths.contains_key("/group/{jid}/joinapprovalmode"));
+        assert!(paths.contains_key("/labels/edit"));
+        assert!(paths.contains_key("/labels/chat"));
+        assert!(paths.contains_key("/labels/message"));
+        assert!(paths.contains_key("/session/s3/test"));
+        assert!(paths.contains_key("/admin/sessions/{id}/proxy-pool/release"));
         assert!(paths.contains_key("/call/reject"));
         assert!(paths.contains_key("/admin/proxy-pool"));
         assert!(paths.contains_key("/session/pair"));

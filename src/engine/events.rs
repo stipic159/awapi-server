@@ -12,10 +12,24 @@ use crate::api::dto::{
 };
 use crate::engine::jid::resolve_sender_pn;
 use crate::engine::media::{MediaHandlePayload, encode_media_handle};
-use crate::store::SessionRecord;
+use crate::store::{SessionRecord, SessionSettings};
 
 fn mf_ref<T: Default>(field: &whatsapp_rust::protobuf::MessageField<T>) -> Option<&T> {
     field.as_option()
+}
+
+/// Returns `true` if events from `chat_jid` should be processed under `settings`.
+pub fn should_process_chat_jid(settings: &SessionSettings, chat_jid: &str, is_group: bool) -> bool {
+    if chat_jid == "status@broadcast" {
+        return settings.process_stories;
+    }
+    if is_group || chat_jid.ends_with("@g.us") {
+        return !settings.ignore_groups;
+    }
+    if chat_jid.ends_with("@broadcast") || chat_jid.ends_with("@newsletter") {
+        return !settings.ignore_broadcasts;
+    }
+    true
 }
 
 /// Converts a raw `whatsapp-rust` `Event` into zero or more `AwapiEvent`s.
@@ -28,17 +42,25 @@ pub async fn convert_event(
     event: &Event,
 ) -> Vec<AwapiEvent> {
     let mut out = Vec::new();
+    let settings = &record.settings;
 
     match event {
         Event::Messages(batch) => {
-            if !record.emit_offline_history
+            if !settings.process_incoming_messages {
+                return out;
+            }
+            if !settings.emit_offline_history
                 && (!offline_sync_completed || matches!(batch.origin, BatchOrigin::OfflineDrain))
             {
                 return out;
             }
 
             for inbound in batch.iter() {
-                if record.ignore_from_me && inbound.info.source.is_from_me {
+                if settings.ignore_from_me && inbound.info.source.is_from_me {
+                    continue;
+                }
+                let chat_jid = inbound.info.source.chat.to_string();
+                if !should_process_chat_jid(settings, &chat_jid, inbound.info.source.is_group) {
                     continue;
                 }
                 if let Some(ev) =
@@ -49,7 +71,14 @@ pub async fn convert_event(
             }
         }
         Event::Receipt(rcpt) => {
-            if !record.emit_offline_history && rcpt.offline {
+            if !settings.process_receipts {
+                return out;
+            }
+            if !settings.emit_offline_history && rcpt.offline {
+                return out;
+            }
+            let chat_jid = rcpt.source.chat.to_string();
+            if !should_process_chat_jid(settings, &chat_jid, rcpt.source.is_group) {
                 return out;
             }
             let kind = match rcpt.r#type {
@@ -63,7 +92,7 @@ pub async fn convert_event(
 
             out.push(AwapiEvent::Receipt(ReceiptEvent {
                 session_id: session_id.to_string(),
-                chat_jid: rcpt.source.chat.to_string(),
+                chat_jid,
                 sender_jid: Some(rcpt.source.sender.to_string()),
                 kind,
                 message_ids: rcpt.message_ids.iter().map(|id| id.to_string()).collect(),
@@ -71,6 +100,13 @@ pub async fn convert_event(
             }));
         }
         Event::ChatPresence(cp) => {
+            if !settings.process_presence {
+                return out;
+            }
+            let chat_jid = cp.source.chat.to_string();
+            if !should_process_chat_jid(settings, &chat_jid, cp.source.is_group) {
+                return out;
+            }
             let state = match cp.state {
                 ChatActivity::Typing => ChatPresenceKind::Composing,
                 ChatActivity::RecordingAudio => ChatPresenceKind::Recording,
@@ -78,14 +114,17 @@ pub async fn convert_event(
             };
             out.push(AwapiEvent::ChatPresence(ChatPresenceEvent {
                 session_id: session_id.to_string(),
-                chat_jid: cp.source.chat.to_string(),
+                chat_jid,
                 sender_jid: cp.source.sender.to_string(),
                 state,
                 timestamp: Utc::now(),
             }));
         }
         Event::IncomingCall(call) => {
-            if !record.emit_offline_history && call.offline {
+            if !settings.process_calls {
+                return out;
+            }
+            if !settings.emit_offline_history && call.offline {
                 return out;
             }
             let (action, call_creator_jid, is_video) = match &call.action {
@@ -453,5 +492,24 @@ mod tests {
 
         let unwrapped = unwrap_wa_message(&outer);
         assert_eq!(unwrapped.conversation.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn chat_jid_filtering_respects_session_settings() {
+        let mut settings = SessionSettings::default();
+        assert!(should_process_chat_jid(&settings, "79991234567@s.whatsapp.net", false));
+        assert!(should_process_chat_jid(&settings, "120363000000@g.us", true));
+        assert!(should_process_chat_jid(&settings, "status@broadcast", false));
+        assert!(should_process_chat_jid(&settings, "12345@newsletter", false));
+
+        settings.process_stories = false;
+        settings.ignore_groups = true;
+        settings.ignore_broadcasts = true;
+
+        assert!(should_process_chat_jid(&settings, "79991234567@s.whatsapp.net", false));
+        assert!(!should_process_chat_jid(&settings, "status@broadcast", false));
+        assert!(!should_process_chat_jid(&settings, "120363000000@g.us", true));
+        assert!(!should_process_chat_jid(&settings, "12345@newsletter", false));
+        assert!(!should_process_chat_jid(&settings, "12345@broadcast", false));
     }
 }

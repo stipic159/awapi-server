@@ -11,8 +11,8 @@ use diesel::sqlite::SqliteConnection;
 
 use super::{
     CreateProxyInput, CreateSessionInput, CreateTokenInput, ProxyPoolStore, ProxyRecord, S3Config,
-    Scope, SessionPatch, SessionRecord, SessionStore, SessionTokenRecord, StoreError, TokenStore,
-    WebhookOutboxRecord, WebhookOutboxStore,
+    Scope, SessionPatch, SessionRecord, SessionSettings, SessionStore, SessionTokenRecord,
+    StoreError, TokenStore, WebhookOutboxRecord, WebhookOutboxStore,
 };
 
 /// SQLite-backed control-plane repository for sessions and scoped API tokens.
@@ -84,6 +84,7 @@ fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
             emit_offline_history INTEGER NOT NULL DEFAULT 0,
             ignore_from_me INTEGER NOT NULL DEFAULT 1,
             auto_connect INTEGER NOT NULL DEFAULT 1,
+            settings_json TEXT,
             s3_config_json TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -134,8 +135,9 @@ fn migrate(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     )
     .map_err(map_diesel_err)?;
 
-    // Idempotent column migration for existing databases.
+    // Idempotent column migrations for existing databases.
     let _ = conn.batch_execute("ALTER TABLE sessions ADD COLUMN s3_config_json TEXT;");
+    let _ = conn.batch_execute("ALTER TABLE sessions ADD COLUMN settings_json TEXT;");
     Ok(())
 }
 
@@ -162,6 +164,8 @@ struct SessionRow {
     #[diesel(sql_type = BigInt)]
     auto_connect: i64,
     #[diesel(sql_type = Nullable<Text>)]
+    settings_json: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
     s3_config_json: Option<String>,
     #[diesel(sql_type = Text)]
     created_at: String,
@@ -181,6 +185,15 @@ impl TryFrom<SessionRow> for SessionRecord {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let settings: SessionSettings = match row.settings_json.as_deref() {
+            Some(raw) => serde_json::from_str(raw).map_err(|e| StoreError::Backend(e.to_string()))?,
+            None => SessionSettings {
+                emit_offline_history: row.emit_offline_history != 0,
+                ignore_from_me: row.ignore_from_me != 0,
+                auto_connect: row.auto_connect != 0,
+                ..SessionSettings::default()
+            },
+        };
         Ok(Self {
             id: row.id,
             name: row.name,
@@ -189,9 +202,7 @@ impl TryFrom<SessionRow> for SessionRecord {
             webhook_url: row.webhook_url,
             webhook_secret: row.webhook_secret,
             webhook_events,
-            emit_offline_history: row.emit_offline_history != 0,
-            ignore_from_me: row.ignore_from_me != 0,
-            auto_connect: row.auto_connect != 0,
+            settings,
             s3_config,
             created_at: parse_rfc3339(&row.created_at)?,
             updated_at: parse_rfc3339(&row.updated_at)?,
@@ -272,6 +283,8 @@ impl SessionStore for SqliteControlStore {
         let now = Utc::now();
         let webhook_events_json = serde_json::to_string(&input.webhook_events)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let settings_json = serde_json::to_string(&input.settings)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
 
         let record = SessionRecord {
             id: input.id.clone(),
@@ -281,9 +294,7 @@ impl SessionStore for SqliteControlStore {
             webhook_url: input.webhook_url.clone(),
             webhook_secret: input.webhook_secret.clone(),
             webhook_events: input.webhook_events,
-            emit_offline_history: input.emit_offline_history,
-            ignore_from_me: input.ignore_from_me,
-            auto_connect: input.auto_connect,
+            settings: input.settings.clone(),
             s3_config: None,
             created_at: now,
             updated_at: now,
@@ -296,9 +307,9 @@ impl SessionStore for SqliteControlStore {
                 INSERT INTO sessions (
                     id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
                     webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
-                    s3_config_json, created_at, updated_at
+                    settings_json, s3_config_json, created_at, updated_at
                 )
-                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)
+                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)
                 "#,
             )
             .bind::<Text, _>(&input.id)
@@ -307,9 +318,10 @@ impl SessionStore for SqliteControlStore {
             .bind::<Nullable<Text>, _>(&input.webhook_url)
             .bind::<Nullable<Text>, _>(&input.webhook_secret)
             .bind::<Text, _>(&webhook_events_json)
-            .bind::<BigInt, _>(input.emit_offline_history as i64)
-            .bind::<BigInt, _>(input.ignore_from_me as i64)
-            .bind::<BigInt, _>(input.auto_connect as i64)
+            .bind::<BigInt, _>(input.settings.emit_offline_history as i64)
+            .bind::<BigInt, _>(input.settings.ignore_from_me as i64)
+            .bind::<BigInt, _>(input.settings.auto_connect as i64)
+            .bind::<Text, _>(&settings_json)
             .bind::<Text, _>(&now_str)
             .bind::<Text, _>(&now_str)
             .execute(conn)
@@ -328,7 +340,7 @@ impl SessionStore for SqliteControlStore {
                 r#"
                 SELECT id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
                        webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
-                       s3_config_json, created_at, updated_at
+                       settings_json, s3_config_json, created_at, updated_at
                 FROM sessions
                 WHERE id = ?1
                 "#,
@@ -348,7 +360,7 @@ impl SessionStore for SqliteControlStore {
                 r#"
                 SELECT id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
                        webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
-                       s3_config_json, created_at, updated_at
+                       settings_json, s3_config_json, created_at, updated_at
                 FROM sessions
                 ORDER BY created_at ASC
                 "#,
@@ -388,14 +400,8 @@ impl SessionStore for SqliteControlStore {
         if let Some(webhook_events) = patch.webhook_events {
             current.webhook_events = webhook_events;
         }
-        if let Some(emit) = patch.emit_offline_history {
-            current.emit_offline_history = emit;
-        }
-        if let Some(ignore) = patch.ignore_from_me {
-            current.ignore_from_me = ignore;
-        }
-        if let Some(auto) = patch.auto_connect {
-            current.auto_connect = auto;
+        if let Some(settings_patch) = patch.settings {
+            settings_patch.apply_to(&mut current.settings);
         }
         if let Some(s3) = patch.s3_config {
             current.s3_config = s3;
@@ -403,6 +409,8 @@ impl SessionStore for SqliteControlStore {
         current.updated_at = Utc::now();
 
         let webhook_events_json = serde_json::to_string(&current.webhook_events)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let settings_json = serde_json::to_string(&current.settings)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         let s3_config_json = current
             .s3_config
@@ -419,9 +427,9 @@ impl SessionStore for SqliteControlStore {
                 UPDATE sessions
                 SET name = ?1, proxy_url = ?2, webhook_url = ?3, webhook_secret = ?4,
                     webhook_events_json = ?5, emit_offline_history = ?6,
-                    ignore_from_me = ?7, auto_connect = ?8, s3_config_json = ?9,
-                    updated_at = ?10
-                WHERE id = ?11
+                    ignore_from_me = ?7, auto_connect = ?8, settings_json = ?9,
+                    s3_config_json = ?10, updated_at = ?11
+                WHERE id = ?12
                 "#,
             )
             .bind::<Text, _>(&record_for_db.name)
@@ -429,9 +437,10 @@ impl SessionStore for SqliteControlStore {
             .bind::<Nullable<Text>, _>(&record_for_db.webhook_url)
             .bind::<Nullable<Text>, _>(&record_for_db.webhook_secret)
             .bind::<Text, _>(&webhook_events_json)
-            .bind::<BigInt, _>(record_for_db.emit_offline_history as i64)
-            .bind::<BigInt, _>(record_for_db.ignore_from_me as i64)
-            .bind::<BigInt, _>(record_for_db.auto_connect as i64)
+            .bind::<BigInt, _>(record_for_db.settings.emit_offline_history as i64)
+            .bind::<BigInt, _>(record_for_db.settings.ignore_from_me as i64)
+            .bind::<BigInt, _>(record_for_db.settings.auto_connect as i64)
+            .bind::<Text, _>(&settings_json)
             .bind::<Nullable<Text>, _>(&s3_config_json)
             .bind::<Text, _>(&updated_str)
             .bind::<Text, _>(&record_for_db.id)
@@ -941,15 +950,37 @@ mod tests {
                 webhook_url: None,
                 webhook_secret: None,
                 webhook_events: vec!["message".into()],
-                emit_offline_history: false,
-                ignore_from_me: true,
-                auto_connect: true,
+                settings: SessionSettings {
+                    sync_history: true,
+                    allow_send_messages: false,
+                    ..SessionSettings::default()
+                },
             })
             .await
             .unwrap();
 
         assert_eq!(session.id, "sess_1");
+        assert!(session.settings.sync_history);
+        assert!(!session.settings.allow_send_messages);
         assert_eq!(store.list_sessions().await.unwrap().len(), 1);
+
+        let updated = store
+            .update_session(
+                "sess_1",
+                SessionPatch {
+                    settings: Some(crate::store::SessionSettingsPatch {
+                        allow_send_messages: Some(true),
+                        auto_reject_calls: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated.settings.allow_send_messages);
+        assert!(updated.settings.auto_reject_calls);
+        assert!(updated.settings.sync_history);
 
         let token = store
             .create_token(CreateTokenInput {

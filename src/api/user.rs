@@ -3,12 +3,16 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
+use utoipa::IntoParams;
 use whatsapp_rust::features::{ProfilePictureRequest, ProfilePictureTarget};
 use whatsapp_rust::wacore::iq::contacts::ProfilePictureType;
+use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
 
 use crate::api::dto::{
-    AvatarResponse, BlockUserRequest, BlocklistResponse, CheckUserResult, CheckUsersRequest,
-    OkResponse, UserInfoItem, UserInfoRequest,
+    AvatarResponse, BlockUserRequest, BlocklistResponse, BusinessProfileRequest,
+    BusinessProfileResponse, CheckUserResult, CheckUsersRequest, ContactItemDto, OkResponse,
+    SetUserPrivacyRequest, UserInfoItem, UserInfoRequest, UserPresenceSubscribeRequest,
+    UserPrivacyItemDto, UserPrivacyResponse,
 };
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
@@ -16,8 +20,10 @@ use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 use crate::store::Scope;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct AvatarQuery {
+    #[serde(default)]
+    pub jid: Option<String>,
     #[serde(default)]
     pub preview: bool,
 }
@@ -121,7 +127,7 @@ pub async fn user_info(
 #[utoipa::path(
     get,
     path = "/user/{jid}/avatar",
-    params(("jid" = String, Path, description = "User or group JID")),
+    params(("jid" = String, Path, description = "User or group JID"), AvatarQuery),
     responses(
         (status = 200, description = "Profile picture URL metadata", body = AvatarResponse),
         (status = 401, description = "Unauthorized", body = ErrorBody)
@@ -134,8 +140,40 @@ pub async fn get_avatar(
     Path(jid): Path<String>,
     Query(query): Query<AvatarQuery>,
 ) -> Result<Json<AvatarResponse>, ApiError> {
+    get_avatar_impl(auth, state, Some(jid), query).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/avatar",
+    params(AvatarQuery),
+    responses(
+        (status = 200, description = "Profile picture URL metadata (pass ?jid=...)", body = AvatarResponse),
+        (status = 400, description = "Missing jid query parameter", body = ErrorBody),
+        (status = 401, description = "Unauthorized", body = ErrorBody)
+    ),
+    security(("session_bearer" = []))
+)]
+pub async fn get_avatar_query(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AvatarQuery>,
+) -> Result<Json<AvatarResponse>, ApiError> {
+    get_avatar_impl(auth, state, None, query).await
+}
+
+async fn get_avatar_impl(
+    auth: SessionAuth,
+    state: Arc<AppState>,
+    path_jid: Option<String>,
+    query: AvatarQuery,
+) -> Result<Json<AvatarResponse>, ApiError> {
     auth.require_scope(Scope::ContactsRead)?;
-    let parsed_jid = parse_target_jid(&jid)?;
+    let raw_jid = path_jid
+        .or(query.jid)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::BadRequest("jid parameter is required".into()))?;
+    let parsed_jid = parse_target_jid(&raw_jid)?;
     let jid_str = parsed_jid.to_string();
     auth.require_jid_access(&jid_str)?;
 
@@ -189,6 +227,14 @@ pub async fn block_user(
     Json(req): Json<BlockUserRequest>,
 ) -> Result<Json<OkResponse>, ApiError> {
     auth.require_scope(Scope::ContactsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_contacts_manage,
+            "allow_contacts_manage",
+        )
+        .await?;
     let jid = parse_target_jid(&req.jid)?;
     auth.require_jid_access(&jid.to_string())?;
 
@@ -215,6 +261,14 @@ pub async fn unblock_user(
     Json(req): Json<BlockUserRequest>,
 ) -> Result<Json<OkResponse>, ApiError> {
     auth.require_scope(Scope::ContactsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_contacts_manage,
+            "allow_contacts_manage",
+        )
+        .await?;
     let jid = parse_target_jid(&req.jid)?;
     auth.require_jid_access(&jid.to_string())?;
 
@@ -249,4 +303,232 @@ pub async fn blocklist(
     Ok(Json(BlocklistResponse {
         jids: entries.into_iter().map(|e| e.jid.to_string()).collect(),
     }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/privacy",
+    responses((status = 200, description = "Current account privacy settings", body = UserPrivacyResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_privacy(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<UserPrivacyResponse>, ApiError> {
+    auth.require_scope(Scope::SessionRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let resp = client
+        .fetch_privacy_settings()
+        .await
+        .map_err(|e| ApiError::Internal(format!("fetch_privacy_settings failed: {e}")))?;
+
+    let settings = resp
+        .settings
+        .into_iter()
+        .map(|s| UserPrivacyItemDto {
+            category: privacy_category_to_str(&s.category),
+            value: privacy_value_to_str(&s.value),
+        })
+        .collect();
+
+    Ok(Json(UserPrivacyResponse { settings }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/user/privacy",
+    request_body = SetUserPrivacyRequest,
+    responses((status = 200, description = "Privacy setting updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_privacy(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetUserPrivacyRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::SessionManage)?;
+    let category = parse_privacy_category(&req.category)?;
+    let value = parse_privacy_value(&req.value)?;
+    if !category.is_valid_value(&value) {
+        return Err(ApiError::BadRequest(format!(
+            "value '{}' is not valid for privacy category '{}'",
+            req.value, req.category
+        )));
+    }
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .set_privacy_setting(category, value)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_privacy_setting failed: {e}")))?;
+
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/user/presence/subscribe",
+    request_body = UserPresenceSubscribeRequest,
+    responses((status = 200, description = "Subscribed to user presence updates", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn presence_subscribe(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UserPresenceSubscribeRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let jid = parse_target_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .presence()
+        .subscribe(&jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("presence subscribe failed: {e}")))?;
+
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/user/business-profile",
+    request_body = BusinessProfileRequest,
+    responses((status = 200, description = "WhatsApp Business profile info", body = BusinessProfileResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn business_profile(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BusinessProfileRequest>,
+) -> Result<Json<BusinessProfileResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let jid = parse_target_jid(&req.jid)?;
+    let jid_str = jid.to_string();
+    auth.require_jid_access(&jid_str)?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let profile = client
+        .get_business_profile(&jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_business_profile failed: {e}")))?;
+
+    Ok(Json(match profile {
+        Some(p) => BusinessProfileResponse {
+            jid: jid_str,
+            found: true,
+            description: if p.description.is_empty() {
+                None
+            } else {
+                Some(p.description)
+            },
+            email: p.email,
+            websites: p.website,
+            categories: p.categories.into_iter().map(|c| c.name).collect(),
+            address: p.address,
+            timezone: p.business_hours.timezone,
+        },
+        None => BusinessProfileResponse {
+            jid: jid_str,
+            found: false,
+            description: None,
+            email: None,
+            websites: vec![],
+            categories: vec![],
+            address: None,
+            timezone: None,
+        },
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/user/contacts",
+    responses((status = 200, description = "Known contacts from local session cache", body = [ContactItemDto])),
+    security(("session_bearer" = []))
+)]
+pub async fn list_contacts(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<ContactItemDto>>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let mappings = client
+        .persistence_manager()
+        .backend()
+        .get_all_lid_mappings()
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_all_lid_mappings failed: {e}")))?;
+
+    let contacts = mappings
+        .into_iter()
+        .map(|m| ContactItemDto {
+            jid: format!("{}@s.whatsapp.net", m.phone_number),
+            phone: Some(m.phone_number),
+            lid: Some(format!("{}@lid", m.lid)),
+        })
+        .collect();
+
+    Ok(Json(contacts))
+}
+
+fn parse_privacy_category(raw: &str) -> Result<PrivacyCategory, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "last" | "last_seen" => Ok(PrivacyCategory::Last),
+        "online" => Ok(PrivacyCategory::Online),
+        "profile" | "profile_photo" => Ok(PrivacyCategory::Profile),
+        "status" => Ok(PrivacyCategory::Status),
+        "groupadd" | "group_add" => Ok(PrivacyCategory::GroupAdd),
+        "readreceipts" | "read_receipts" => Ok(PrivacyCategory::ReadReceipts),
+        "calladd" | "call_add" => Ok(PrivacyCategory::CallAdd),
+        "messages" => Ok(PrivacyCategory::Messages),
+        "defense" | "defense_mode" => Ok(PrivacyCategory::DefenseMode),
+        other => Err(ApiError::BadRequest(format!(
+            "unsupported privacy category '{other}'"
+        ))),
+    }
+}
+
+fn parse_privacy_value(raw: &str) -> Result<PrivacyValue, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok(PrivacyValue::All),
+        "contacts" => Ok(PrivacyValue::Contacts),
+        "contact_blacklist" => Ok(PrivacyValue::ContactBlacklist),
+        "none" => Ok(PrivacyValue::None),
+        "match_last_seen" => Ok(PrivacyValue::MatchLastSeen),
+        "known" => Ok(PrivacyValue::Known),
+        "off" => Ok(PrivacyValue::Off),
+        "on_standard" => Ok(PrivacyValue::OnStandard),
+        other => Err(ApiError::BadRequest(format!(
+            "unsupported privacy value '{other}'"
+        ))),
+    }
+}
+
+fn privacy_category_to_str(cat: &PrivacyCategory) -> String {
+    match cat {
+        PrivacyCategory::Last => "last".into(),
+        PrivacyCategory::Online => "online".into(),
+        PrivacyCategory::Profile => "profile".into(),
+        PrivacyCategory::Status => "status".into(),
+        PrivacyCategory::GroupAdd => "groupadd".into(),
+        PrivacyCategory::ReadReceipts => "readreceipts".into(),
+        PrivacyCategory::CallAdd => "calladd".into(),
+        PrivacyCategory::Messages => "messages".into(),
+        PrivacyCategory::DefenseMode => "defense".into(),
+        PrivacyCategory::Other(s) => s.clone(),
+    }
+}
+
+fn privacy_value_to_str(val: &PrivacyValue) -> String {
+    match val {
+        PrivacyValue::All => "all".into(),
+        PrivacyValue::Contacts => "contacts".into(),
+        PrivacyValue::ContactBlacklist => "contact_blacklist".into(),
+        PrivacyValue::None => "none".into(),
+        PrivacyValue::MatchLastSeen => "match_last_seen".into(),
+        PrivacyValue::Known => "known".into(),
+        PrivacyValue::Off => "off".into(),
+        PrivacyValue::OnStandard => "on_standard".into(),
+        PrivacyValue::Other(s) => s.clone(),
+    }
 }

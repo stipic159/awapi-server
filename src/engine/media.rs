@@ -204,6 +204,7 @@ pub async fn upload_and_build_message(
     client: &Client,
     meta: &SendMediaMeta,
     bytes: Vec<u8>,
+    context_info: Option<wa::ContextInfo>,
 ) -> Result<wa::Message, ApiError> {
     let media_type = match meta.kind {
         MediaKind::Image => MediaType::Image,
@@ -230,10 +231,12 @@ pub async fn upload_and_build_message(
         .await
         .map_err(|e| ApiError::Internal(format!("whatsapp media upload failed: {e}")))?;
 
-    let context_info = meta.reply_to_id.as_ref().map(|id| {
-        let mut ctx = wa::ContextInfo::default();
-        ctx.stanza_id = Some(id.clone());
-        ctx
+    let context_info = context_info.or_else(|| {
+        meta.reply_to_id.as_ref().map(|id| {
+            let mut ctx = wa::ContextInfo::default();
+            ctx.stanza_id = Some(id.clone());
+            ctx
+        })
     });
 
     let mut msg = wa::Message::default();

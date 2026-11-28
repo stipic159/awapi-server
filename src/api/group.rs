@@ -2,16 +2,19 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use base64::Engine;
 use serde::Deserialize;
 use whatsapp_rust::{
     GroupCreateOptions, GroupDescription, GroupMetadata, GroupParticipantOptions, GroupSubject,
-    Jid, PreviousDescription,
+    Jid, MemberAddMode, MembershipApprovalMode, PreviousDescription,
 };
 
 use crate::api::dto::{
     CreateGroupRequest, GroupInfoResponse, GroupInviteLinkResponse, GroupOverviewDto,
     GroupParticipantAction, GroupParticipantDto, GroupParticipantsRequest, GroupSettingsRequest,
-    OkResponse,
+    MembershipRequestItem, OkResponse, SetGroupEphemeralRequest, SetGroupJoinApprovalRequest,
+    SetGroupLockedRequest, SetGroupMemberAddModeRequest, SetGroupPhotoRequest,
+    UpdateGroupNameRequest, UpdateMembershipRequestsRequest,
 };
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
@@ -38,6 +41,14 @@ pub async fn create_group(
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<Json<GroupInfoResponse>, ApiError> {
     auth.require_scope(Scope::GroupsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_groups_manage,
+            "allow_groups_manage",
+        )
+        .await?;
     state
         .rate_limiter
         .check_and_consume(&auth.token.id, auth.token.rate_limit_per_min)
@@ -163,6 +174,14 @@ pub async fn update_participants(
     Json(req): Json<GroupParticipantsRequest>,
 ) -> Result<Json<OkResponse>, ApiError> {
     auth.require_scope(Scope::GroupsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_groups_manage,
+            "allow_groups_manage",
+        )
+        .await?;
     let jid = parse_target_jid(&raw_jid)?;
     auth.require_jid_access(&jid.to_string())?;
 
@@ -220,6 +239,14 @@ pub async fn update_settings(
     Json(req): Json<GroupSettingsRequest>,
 ) -> Result<Json<OkResponse>, ApiError> {
     auth.require_scope(Scope::GroupsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_groups_manage,
+            "allow_groups_manage",
+        )
+        .await?;
     let jid = parse_target_jid(&raw_jid)?;
     auth.require_jid_access(&jid.to_string())?;
 
@@ -260,6 +287,299 @@ pub async fn update_settings(
             .map_err(|e| ApiError::Internal(format!("set_ephemeral failed: {e}")))?;
     }
 
+    Ok(Json(OkResponse { ok: true }))
+}
+
+async fn require_group_manage(
+    auth: &SessionAuth,
+    state: &AppState,
+    raw_jid: &str,
+) -> Result<Jid, ApiError> {
+    auth.require_scope(Scope::GroupsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_groups_manage,
+            "allow_groups_manage",
+        )
+        .await?;
+    let jid = parse_target_jid(raw_jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    Ok(jid)
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/name",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = UpdateGroupNameRequest,
+    responses((status = 200, description = "Group name updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_name(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<UpdateGroupNameRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let subj = GroupSubject::new(req.name).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_subject(&jid, subj)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_subject failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/photo",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupPhotoRequest,
+    responses((status = 200, description = "Group photo updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_photo(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupPhotoRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let raw_b64 = req
+        .image_base64
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(&req.image_base64);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid base64 image: {e}")))?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_profile_picture(jid, bytes)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_profile_picture failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/photo/remove",
+    params(("jid" = String, Path, description = "Group JID")),
+    responses((status = 200, description = "Group photo removed", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn remove_group_photo(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .remove_profile_picture(jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("remove_profile_picture failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/locked",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupLockedRequest,
+    responses((status = 200, description = "Group locked state updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_locked(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupLockedRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_locked(jid, req.locked)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_locked failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/memberaddmode",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupMemberAddModeRequest,
+    responses((status = 200, description = "Group member add mode updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_member_add_mode(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupMemberAddModeRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "all_member_add" | "all" => MemberAddMode::AllMemberAdd,
+        "admin_add" | "admins" => MemberAddMode::AdminAdd,
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid member add mode '{other}': expected 'all_member_add' or 'admin_add'"
+            )));
+        }
+    };
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_member_add_mode(jid, mode)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_member_add_mode failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/ephemeral",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupEphemeralRequest,
+    responses((status = 200, description = "Group ephemeral timer updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_ephemeral(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupEphemeralRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_ephemeral(jid, req.duration_seconds)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_ephemeral failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/group/{jid}/requestparticipants",
+    params(("jid" = String, Path, description = "Group JID")),
+    responses((status = 200, description = "Pending membership approval requests", body = [MembershipRequestItem])),
+    security(("session_bearer" = []))
+)]
+pub async fn get_request_participants(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<Vec<MembershipRequestItem>>, ApiError> {
+    auth.require_scope(Scope::GroupsRead)?;
+    let jid = parse_target_jid(&jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let requests = client
+        .groups()
+        .get_membership_requests(jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_membership_requests failed: {e}")))?;
+
+    Ok(Json(
+        requests
+            .into_iter()
+            .map(|r| MembershipRequestItem {
+                jid: r.jid.to_string(),
+                requested_at: r.request_time.map(|t| t as i64),
+            })
+            .collect(),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/updaterequestparticipants",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = UpdateMembershipRequestsRequest,
+    responses((status = 200, description = "Membership requests processed", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn update_request_participants(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<UpdateMembershipRequestsRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let participants: Vec<Jid> = req
+        .participants
+        .iter()
+        .map(|p| parse_target_jid(p))
+        .collect::<Result<_, _>>()?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+
+    match req.action.trim().to_ascii_lowercase().as_str() {
+        "approve" => {
+            client
+                .groups()
+                .approve_membership_requests(jid, &participants)
+                .await
+                .map_err(|e| {
+                    ApiError::Internal(format!("approve_membership_requests failed: {e}"))
+                })?;
+        }
+        "reject" => {
+            client
+                .groups()
+                .reject_membership_requests(jid, &participants)
+                .await
+                .map_err(|e| {
+                    ApiError::Internal(format!("reject_membership_requests failed: {e}"))
+                })?;
+        }
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid action '{other}': expected 'approve' or 'reject'"
+            )));
+        }
+    }
+
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/group/{jid}/joinapprovalmode",
+    params(("jid" = String, Path, description = "Group JID")),
+    request_body = SetGroupJoinApprovalRequest,
+    responses((status = 200, description = "Group join approval mode updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_group_join_approval_mode(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+    Json(req): Json<SetGroupJoinApprovalRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let jid = require_group_manage(&auth, &state, &jid).await?;
+    let mode = if req.enabled {
+        MembershipApprovalMode::On
+    } else {
+        MembershipApprovalMode::Off
+    };
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .groups()
+        .set_membership_approval(jid, mode)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_membership_approval failed: {e}")))?;
     Ok(Json(OkResponse { ok: true }))
 }
 

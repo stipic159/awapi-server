@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::engine::SessionState;
-use crate::store::{Scope, SessionRecord, SessionTokenRecord};
+use crate::store::{Scope, SessionRecord, SessionSettings, SessionSettingsPatch, SessionTokenRecord};
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct HealthResponse {
@@ -23,15 +23,10 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     pub webhook_events: Vec<String>,
     #[serde(default)]
-    pub emit_offline_history: bool,
-    #[serde(default = "default_true")]
-    pub ignore_from_me: bool,
-    #[serde(default = "default_true")]
-    pub auto_connect: bool,
-}
-
-fn default_true() -> bool {
-    true
+    pub settings: SessionSettings,
+    /// Optional scopes for the initial API token created with this session (defaults to `["*"]`).
+    #[serde(default)]
+    pub initial_scopes: Option<Vec<Scope>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -275,6 +270,10 @@ pub struct SendTextRequest {
     #[serde(default)]
     pub reply_to_id: Option<String>,
     #[serde(default)]
+    pub reply_to_participant: Option<String>,
+    #[serde(default)]
+    pub reply_to_text: Option<String>,
+    #[serde(default)]
     pub mentioned_jids: Vec<String>,
 }
 
@@ -384,6 +383,10 @@ pub struct SendMediaMeta {
     pub is_voice_note: bool,
     #[serde(default)]
     pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_participant: Option<String>,
+    #[serde(default)]
+    pub reply_to_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -495,11 +498,7 @@ pub struct UpdateSessionRequest {
     #[serde(default)]
     pub webhook_events: Option<Vec<String>>,
     #[serde(default)]
-    pub emit_offline_history: Option<bool>,
-    #[serde(default)]
-    pub ignore_from_me: Option<bool>,
-    #[serde(default)]
-    pub auto_connect: Option<bool>,
+    pub settings: Option<SessionSettingsPatch>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -633,6 +632,263 @@ pub struct RejectCallRequest {
     pub from_jid: String,
     #[serde(default)]
     pub call_creator_jid: Option<String>,
+}
+
+// ============================================================================
+// Extended User, Privacy & Business Profile DTOs
+// ============================================================================
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserPrivacyItemDto {
+    pub category: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserPrivacyResponse {
+    pub settings: Vec<UserPrivacyItemDto>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetUserPrivacyRequest {
+    pub category: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UserPresenceSubscribeRequest {
+    pub jid: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct BusinessProfileRequest {
+    pub jid: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BusinessProfileResponse {
+    pub jid: String,
+    pub found: bool,
+    pub description: Option<String>,
+    pub email: Option<String>,
+    pub websites: Vec<String>,
+    pub categories: Vec<String>,
+    pub address: Option<String>,
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ContactItemDto {
+    pub jid: String,
+    pub phone: Option<String>,
+    pub lid: Option<String>,
+}
+
+// ============================================================================
+// Extended Chat State & Interactive DTOs
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MarkPlayedRequest {
+    pub to: String,
+    pub message_ids: Vec<String>,
+    #[serde(default)]
+    pub sender_jid: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PinMessageRequest {
+    pub to: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub from_me: Option<bool>,
+    #[serde(default)]
+    pub participant_jid: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<u32>,
+    #[serde(default = "default_true_flag")]
+    pub pin: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PinChatRequest {
+    pub chat_jid: String,
+    #[serde(default = "default_true_flag")]
+    pub pin: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct StarMessageRequest {
+    pub to: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub from_me: Option<bool>,
+    #[serde(default)]
+    pub participant_jid: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub star: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MuteChatRequest {
+    pub chat_jid: String,
+    #[serde(default = "default_true_flag")]
+    pub mute: bool,
+    #[serde(default)]
+    pub duration_seconds: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UnreadChatRequest {
+    pub chat_jid: String,
+    #[serde(default = "default_true_flag")]
+    pub unread: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendTemplateButtonDto {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub display_text: String,
+    /// "quick_reply" | "cta_url" | "cta_call" | "cta_copy"
+    pub button_type: String,
+    #[serde(default)]
+    pub payload: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendTemplateRequest {
+    pub to: String,
+    pub text: String,
+    #[serde(default)]
+    pub footer: Option<String>,
+    pub buttons: Vec<SendTemplateButtonDto>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CarouselCardDto {
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub footer: Option<String>,
+    #[serde(default)]
+    pub buttons: Vec<SendTemplateButtonDto>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendCarouselRequest {
+    pub to: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    pub cards: Vec<CarouselCardDto>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+}
+
+// ============================================================================
+// Extended Group Admin DTOs
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateGroupNameRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupPhotoRequest {
+    pub image_base64: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupLockedRequest {
+    pub locked: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupMemberAddModeRequest {
+    /// "all_member_add" | "admin_add"
+    pub mode: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupEphemeralRequest {
+    /// 0 (off), 86400 (24h), 604800 (7d), 7776000 (90d)
+    pub duration_seconds: u32,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MembershipRequestItem {
+    pub jid: String,
+    pub requested_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateMembershipRequestsRequest {
+    pub participants: Vec<String>,
+    /// "approve" | "reject"
+    pub action: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetGroupJoinApprovalRequest {
+    pub enabled: bool,
+}
+
+// ============================================================================
+// WhatsApp Business Labels DTOs
+// ============================================================================
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LabelEditRequest {
+    #[serde(default)]
+    pub label_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<i32>,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LabelChatRequest {
+    pub label_id: String,
+    pub chat_jid: String,
+    #[serde(default = "default_true_flag")]
+    pub add: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LabelMessageRequest {
+    pub label_id: String,
+    pub chat_jid: String,
+    pub message_id: String,
+    #[serde(default = "default_true_flag")]
+    pub add: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LabelItemResponse {
+    pub label_id: String,
+    pub name: String,
+    pub color: i32,
+}
+
+// ============================================================================
+// S3 & Proxy Pool Admin DTOs
+// ============================================================================
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct S3TestResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateProxyPoolRequest {
+    pub url: String,
 }
 
 #[cfg(test)]

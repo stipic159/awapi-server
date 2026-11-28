@@ -5,7 +5,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 
 use crate::api::dto::{
-    OkResponse, PairCodeRequest, PairCodeResponse, QrResponse, S3ConfigResponse,
+    OkResponse, PairCodeRequest, PairCodeResponse, QrResponse, S3ConfigResponse, S3TestResponse,
     UpdateProxyRequest, UpdateS3ConfigRequest, UpdateWebhookRequest, WebhookConfigResponse,
 };
 use crate::auth::SessionAuth;
@@ -13,7 +13,9 @@ use crate::engine::SessionRuntimeStatus;
 use crate::engine::proxy::ProxyStreamDialer;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
-use crate::store::{S3Config, Scope, SessionPatch, SessionTokenRecord};
+use crate::store::{
+    S3Config, Scope, SessionPatch, SessionSettings, SessionSettingsPatch, SessionTokenRecord,
+};
 
 #[utoipa::path(
     get,
@@ -293,6 +295,100 @@ pub async fn update_s3_config(
         .await?;
     state.manager.update_slot_record(updated.clone()).await;
     Ok(Json(s3_to_response(updated.s3_config)))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/session/s3/config",
+    responses((status = 200, description = "S3 configuration cleared", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn delete_s3_config(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::SessionManage)?;
+    let updated = state
+        .sessions
+        .update_session(
+            &auth.token.session_id,
+            SessionPatch {
+                s3_config: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+    state.manager.update_slot_record(updated).await;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/session/s3/test",
+    responses((status = 200, description = "S3 connectivity test result", body = S3TestResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn test_s3_config(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<S3TestResponse>, ApiError> {
+    auth.require_scope(Scope::SessionRead)?;
+    let session = state
+        .sessions
+        .get_session(&auth.token.session_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("session '{}'", auth.token.session_id)))?;
+    let cfg = session
+        .s3_config
+        .ok_or_else(|| ApiError::BadRequest("S3 configuration is not set for this session".into()))?;
+    let (success, message) = crate::engine::s3::test_s3_connection(&state.http, &cfg).await?;
+    Ok(Json(S3TestResponse { success, message }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/session/settings",
+    responses((status = 200, description = "Current session settings and capabilities", body = SessionSettings)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_settings(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<SessionSettings>, ApiError> {
+    auth.require_scope(Scope::SessionRead)?;
+    let session = state
+        .sessions
+        .get_session(&auth.token.session_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("session '{}'", auth.token.session_id)))?;
+    Ok(Json(session.settings))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/session/settings",
+    request_body = SessionSettingsPatch,
+    responses((status = 200, description = "Session settings updated", body = SessionSettings)),
+    security(("session_bearer" = []))
+)]
+pub async fn update_settings(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<SessionSettingsPatch>,
+) -> Result<Json<SessionSettings>, ApiError> {
+    auth.require_scope(Scope::SessionManage)?;
+    let updated = state
+        .sessions
+        .update_session(
+            &auth.token.session_id,
+            SessionPatch {
+                settings: Some(patch),
+                ..Default::default()
+            },
+        )
+        .await?;
+    state.manager.update_slot_record(updated.clone()).await;
+    Ok(Json(updated.settings))
 }
 
 fn s3_to_response(cfg: Option<S3Config>) -> S3ConfigResponse {

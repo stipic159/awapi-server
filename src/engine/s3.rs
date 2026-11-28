@@ -85,6 +85,74 @@ pub async fn upload_to_s3(
     })
 }
 
+/// Tests S3 connectivity and credentials using a signed HEAD request on the bucket.
+pub async fn test_s3_connection(
+    http: &reqwest::Client,
+    cfg: &S3Config,
+) -> Result<(bool, String), ApiError> {
+    let endpoint = cfg.endpoint.trim_end_matches('/');
+    let full_url = format!("{endpoint}/{}", cfg.bucket);
+    let parsed = Url::parse(&full_url)
+        .map_err(|e| ApiError::BadRequest(format!("invalid S3 URL '{full_url}': {e}")))?;
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| ApiError::BadRequest("S3 endpoint missing host".into()))?;
+    let host_header = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+
+    let now = Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let payload_hash = sha256_hex(&[]);
+
+    let canonical_uri = parsed.path();
+    let canonical_headers = format!(
+        "host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+
+    let canonical_request = format!(
+        "HEAD\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let signing_key = derive_signing_key(&cfg.secret_key, &date_stamp, &cfg.region, "s3");
+    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        cfg.access_key
+    );
+
+    match http
+        .head(&full_url)
+        .header("Host", host_header)
+        .header("x-amz-content-sha256", payload_hash)
+        .header("x-amz-date", amz_date)
+        .header("Authorization", authorization)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                Ok((true, format!("S3 bucket '{}' is reachable and authenticated", cfg.bucket)))
+            } else {
+                Ok((
+                    false,
+                    format!("S3 returned status {}", resp.status()),
+                ))
+            }
+        }
+        Err(e) => Ok((false, format!("S3 connection error: {e}"))),
+    }
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);

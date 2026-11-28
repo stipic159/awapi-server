@@ -33,6 +33,14 @@ pub async fn send_media(
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     auth.require_scope(Scope::MediaUpload)?;
     state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    state
         .rate_limiter
         .check_and_consume(&auth.token.id, auth.token.rate_limit_per_min)
         .await?;
@@ -88,7 +96,22 @@ async fn finish_send_media(
     auth.require_jid_access(&chat_str)?;
 
     let client = state.manager.client(&auth.token.session_id).await?;
-    let wa_msg = upload_and_build_message(&client, &meta, bytes).await?;
+    let context_info = match meta.reply_to_id.as_deref() {
+        Some(reply_id) => Some(
+            state
+                .manager
+                .build_quote_context(
+                    &auth.token.session_id,
+                    &chat_jid,
+                    reply_id,
+                    meta.reply_to_participant.as_deref(),
+                    meta.reply_to_text.as_deref(),
+                )
+                .await?,
+        ),
+        None => None,
+    };
+    let wa_msg = upload_and_build_message(&client, &meta, bytes, context_info).await?;
     let res = client
         .send(SendRequest::new(&chat_jid, wa_msg))
         .await

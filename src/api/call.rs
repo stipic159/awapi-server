@@ -29,6 +29,14 @@ pub async fn reject_call(
     Json(req): Json<RejectCallRequest>,
 ) -> Result<Json<OkResponse>, ApiError> {
     auth.require_scope(Scope::CallsManage)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.process_calls,
+            "process_calls",
+        )
+        .await?;
     let from_jid = parse_target_jid(&req.from_jid)?;
     auth.require_jid_access(&from_jid.to_string())?;
     let call_creator = req

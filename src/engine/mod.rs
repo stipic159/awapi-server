@@ -5,7 +5,7 @@ pub mod proxy;
 pub mod ratelimit;
 pub mod s3;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -13,16 +13,25 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
 use tracing::{error, info, warn};
 use utoipa::ToSchema;
+use uuid::Uuid;
+use wacore::proto_helpers::{
+    MessageBuilderExt, build_quote_context as build_raw_quote_context,
+    build_quote_context_with_info,
+};
+use wacore::types::call::CallAction;
 use wacore::types::events::Event;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::client::Client;
+use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{Jid, NodeBuilder};
 use whatsapp_rust_sqlite_storage::SqliteStore;
 
 use crate::api::dto::AwapiEvent;
 use crate::config::AppConfig;
 use crate::error::ApiError;
-use crate::store::{SessionRecord, SessionStore};
+use crate::store::{SessionRecord, SessionSettings, SessionStore};
 use crate::webhook::WebhookDispatcher;
 
 /// Lifecycle state of a WhatsApp session engine instance.
@@ -52,6 +61,39 @@ struct ActiveRuntime {
     handle: BotHandle,
 }
 
+#[derive(Clone)]
+struct CachedQuote {
+    sender_jid: Jid,
+    chat_jid: Jid,
+    message: wa::Message,
+}
+
+#[derive(Default)]
+struct QuoteCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, CachedQuote>,
+}
+
+impl QuoteCache {
+    const MAX_ENTRIES: usize = 512;
+
+    fn insert(&mut self, id: String, quote: CachedQuote) {
+        if !self.entries.contains_key(&id) {
+            if self.order.len() >= Self::MAX_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(id.clone());
+        }
+        self.entries.insert(id, quote);
+    }
+
+    fn get(&self, id: &str) -> Option<&CachedQuote> {
+        self.entries.get(id)
+    }
+}
+
 struct SessionSlot {
     record: SessionRecord,
     state: SessionState,
@@ -60,6 +102,7 @@ struct SessionSlot {
     offline_sync_completed: bool,
     runtime: Option<ActiveRuntime>,
     events_tx: broadcast::Sender<AwapiEvent>,
+    quote_cache: QuoteCache,
 }
 
 /// Coordinates all live `whatsapp-rust` bot instances across configured sessions.
@@ -89,7 +132,7 @@ impl SessionManager {
         let records = self.store.list_sessions().await?;
         for record in records {
             let id = record.id.clone();
-            let auto_connect = record.auto_connect;
+            let auto_connect = record.settings.auto_connect;
             self.register_slot(record).await;
             if auto_connect
                 && let Err(err) = self.connect(&id).await
@@ -112,6 +155,7 @@ impl SessionManager {
             offline_sync_completed: false,
             runtime: None,
             events_tx,
+            quote_cache: QuoteCache::default(),
         }));
         self.slots.write().await.insert(id, slot);
     }
@@ -157,10 +201,27 @@ impl SessionManager {
         })
     }
 
+    /// Ensures a session-level capability in `SessionSettings` is enabled, returning `403 Forbidden` otherwise.
+    pub async fn require_capability(
+        &self,
+        session_id: &str,
+        check: impl FnOnce(&SessionSettings) -> bool,
+        capability_name: &str,
+    ) -> Result<(), ApiError> {
+        let slot = self.get_or_load_slot(session_id).await?;
+        let allowed = check(&slot.read().await.record.settings);
+        if !allowed {
+            return Err(ApiError::Forbidden(format!(
+                "session capability '{capability_name}' is disabled"
+            )));
+        }
+        Ok(())
+    }
+
     /// Starts (or ensures) the `whatsapp-rust` connection for `session_id`.
     pub async fn connect(self: &Arc<Self>, session_id: &str) -> Result<SessionRuntimeStatus, ApiError> {
         let slot = self.get_or_load_slot(session_id).await?;
-        let proxy_url = {
+        let (proxy_url, settings) = {
             let mut guard = slot.write().await;
             if guard.runtime.is_some() {
                 return Ok(SessionRuntimeStatus {
@@ -175,11 +236,12 @@ impl SessionManager {
             guard.state = SessionState::Connecting;
             guard.qr_code = None;
             guard.pair_code = None;
-            guard
+            let proxy = guard
                 .record
                 .proxy_url
                 .clone()
-                .or_else(|| self.config.default_proxy.clone())
+                .or_else(|| self.config.default_proxy.clone());
+            (proxy, guard.record.settings.clone())
         };
 
         let (transport_factory, http_client) =
@@ -201,10 +263,19 @@ impl SessionManager {
         let hmac_secret = self.config.admin_token.clone();
         let sid = session_id.to_string();
 
-        let bot = Bot::builder()
+        let mut builder = Bot::builder()
             .with_backend(backend)
             .with_transport_factory(transport_factory)
             .with_http_client(http_client)
+            .with_presence_policy(if settings.always_online {
+                PresencePolicy::Automatic
+            } else {
+                PresencePolicy::Manual
+            });
+        if !settings.sync_history {
+            builder = builder.skip_history_sync();
+        }
+        let bot = builder
             .on_event(move |event, client| {
                 let slot = slot_for_events.clone();
                 let store = store_for_events.clone();
@@ -318,6 +389,36 @@ impl SessionManager {
             guard.pair_code = Some(code.clone());
         }
         Ok(code)
+    }
+
+    /// Builds a WhatsApp `ContextInfo` for quoting/replying to `reply_to_id`.
+    /// Uses cached inbound message details when available and falls back to caller hints.
+    pub async fn build_quote_context(
+        &self,
+        session_id: &str,
+        target_chat_jid: &Jid,
+        reply_to_id: &str,
+        fallback_participant: Option<&str>,
+        fallback_text: Option<&str>,
+    ) -> Result<wa::ContextInfo, ApiError> {
+        let slot = self.get_or_load_slot(session_id).await?;
+        if let Some(cached) = slot.read().await.quote_cache.get(reply_to_id).cloned() {
+            return Ok(build_quote_context_with_info(
+                reply_to_id,
+                &cached.sender_jid,
+                &cached.chat_jid,
+                target_chat_jid,
+                &cached.message,
+            ));
+        }
+
+        let participant = fallback_participant
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| target_chat_jid.to_string());
+        let quoted_msg = wa::Message::text(fallback_text.unwrap_or_default());
+        Ok(build_raw_quote_context(reply_to_id, participant, &quoted_msg))
     }
 
     async fn get_or_load_slot(&self, session_id: &str) -> Result<Arc<RwLock<SessionSlot>>, ApiError> {
@@ -437,10 +538,56 @@ async fn handle_whatsapp_event(
             slot.write().await.offline_sync_completed = true;
         }
         other => {
+            let inbound_quotes: Vec<(String, CachedQuote)> = other
+                .messages()
+                .filter_map(|inbound| {
+                    let unwrapped = events::unwrap_wa_message(&inbound.message);
+                    (unwrapped.reaction_message.as_option().is_none()
+                        && unwrapped.protocol_message.as_option().is_none())
+                    .then(|| {
+                        (
+                            inbound.info.id.to_string(),
+                            CachedQuote {
+                                sender_jid: inbound.info.source.sender.clone(),
+                                chat_jid: inbound.info.source.chat.clone(),
+                                message: unwrapped.clone(),
+                            },
+                        )
+                    })
+                })
+                .collect();
+            if !inbound_quotes.is_empty() {
+                let mut guard = slot.write().await;
+                for (id, quote) in inbound_quotes {
+                    guard.quote_cache.insert(id, quote);
+                }
+            }
             let (record, offline_done) = {
                 let guard = slot.read().await;
                 (guard.record.clone(), guard.offline_sync_completed)
             };
+            if record.settings.auto_reject_calls
+                && let Event::IncomingCall(call) = other
+                && let CallAction::Offer {
+                    call_id,
+                    call_creator,
+                    ..
+                } = &call.action
+            {
+                let reject_node = NodeBuilder::new("reject")
+                    .attr("call-id", call_id.clone())
+                    .attr("call-creator", call_creator.to_string())
+                    .attr("count", "0")
+                    .build();
+                let call_stanza = NodeBuilder::new("call")
+                    .attr("to", call.from.to_string())
+                    .attr("id", Uuid::new_v4().simple().to_string())
+                    .children([reject_node])
+                    .build();
+                if let Err(err) = client.send_node(call_stanza).await {
+                    warn!(session_id = %session_id, error = %err, "auto_reject_calls failed");
+                }
+            }
             emitted = events::convert_event(
                 session_id,
                 &record,

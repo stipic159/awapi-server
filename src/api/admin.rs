@@ -47,12 +47,14 @@ pub async fn create_session(
             webhook_url: req.webhook_url,
             webhook_secret: req.webhook_secret,
             webhook_events: req.webhook_events,
-            emit_offline_history: req.emit_offline_history,
-            ignore_from_me: req.ignore_from_me,
-            auto_connect: req.auto_connect,
+            settings: req.settings,
         })
         .await?;
 
+    let scopes = match req.initial_scopes {
+        Some(s) if !s.is_empty() => s,
+        _ => Scope::full_access(),
+    };
     let (raw_token, token_hash, token_prefix) = generate_session_token();
     let token_record = state
         .tokens
@@ -62,7 +64,7 @@ pub async fn create_session(
             name: "default-owner".into(),
             token_hash,
             token_prefix,
-            scopes: Scope::full_access(),
+            scopes,
             allowed_jids: None,
             denied_jids: None,
             rate_limit_per_min: None,
@@ -246,9 +248,7 @@ pub async fn update_session(
                 webhook_url: req.webhook_url,
                 webhook_secret: req.webhook_secret,
                 webhook_events: req.webhook_events,
-                emit_offline_history: req.emit_offline_history,
-                ignore_from_me: req.ignore_from_me,
-                auto_connect: req.auto_connect,
+                settings: req.settings,
                 s3_config: None,
             },
         )
@@ -325,4 +325,33 @@ pub async fn delete_proxy(
 ) -> Result<StatusCode, ApiError> {
     state.proxies.delete_proxy(&id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/sessions/{id}/proxy-pool/release",
+    params(("id" = String, Path, description = "Session ID")),
+    responses(
+        (status = 200, description = "Proxy released from session", body = SessionRecord),
+        (status = 404, description = "Session not found", body = ErrorBody)
+    ),
+    security(("admin_bearer" = []))
+)]
+pub async fn release_session_proxy(
+    _admin: AdminAuth,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionRecord>, ApiError> {
+    let updated = state
+        .sessions
+        .update_session(
+            &id,
+            SessionPatch {
+                proxy_url: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+    state.manager.update_slot_record(updated.clone()).await;
+    Ok(Json(updated))
 }
