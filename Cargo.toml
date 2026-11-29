@@ -1,6 +1,6 @@
 [package]
 name = "awapi-server"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Multi-session WhatsApp API gateway in Rust powered by whatsapp-rust"
@@ -51,9 +51,10 @@ subtle = "2.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 dotenvy = "0.15"
+memory-stats = "1"
 
 # WhatsApp engine (local sibling workspace)
-whatsapp-rust = { path = "../../whatsapp-rust" }
+whatsapp-rust = { path = "../../whatsapp-rust", features = ["voip-control"] }
 whatsapp-rust-sqlite-storage = { path = "../../whatsapp-rust/storages/sqlite-storage" }
 whatsapp-rust-tokio-transport = { path = "../../whatsapp-rust/transports/tokio-transport" }
 whatsapp-rust-ureq-http-client = { path = "../../whatsapp-rust/http_clients/ureq-client" }

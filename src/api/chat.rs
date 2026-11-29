@@ -3,17 +3,24 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use chrono::Utc;
-use whatsapp_rust::features::{ClearChatOptions, EventCreationParams};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use whatsapp_rust::features::{
+    ClearChatOptions, EventCreationParams, EventResponseType, PollVoteCiphertext,
+};
 use whatsapp_rust::protobuf::Message as ProtoMessage;
 use whatsapp_rust::send::RevokeType;
+use whatsapp_rust::wacore::event::decrypt_event_response_with_secret;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{ChatActivity, EditRequest, MessageId, MessageRef, PinDuration, SendRequest};
 
 use crate::api::dto::{
-    ArchiveChatRequest, ChatPresenceKind, ClearChatRequest, DeleteMessageRequest,
-    EditMessageRequest, ForwardMessageRequest, ListChatsQuery, ListMessagesQuery,
-    MarkPlayedRequest, MarkReadRequest, MessageSentResponse, MuteChatRequest, NewMessageIdResponse,
-    OkResponse, PinChatRequest, PinMessageRequest, PollVoteRequest, PresenceRequest,
+    ArchiveChatRequest, ChatPresenceKind, ClearChatRequest, DecryptEventResponseRequest,
+    DecryptPollVoteRequest, DecryptedEventResponse, DecryptedPollVoteResponse,
+    DeleteMessageForMeRequest, DeleteMessageRequest, EditMessageRequest, EventResponseKind,
+    ForwardMessageRequest, ListChatsQuery, ListMessagesQuery, LockChatRequest, MarkPlayedRequest,
+    MarkReadRequest, MessageSentResponse, MuteChatRequest, NewMessageIdResponse, OkResponse,
+    PinChatRequest, PinMessageRequest, PollVoteRequest, PresenceRequest, RespondEventRequest,
     SendCarouselRequest, SendContactRequest, SendEventRequest, SendLinkPreviewRequest,
     SendListRequest, SendLiveLocationRequest, SendLocationRequest, SendPollRequest,
     SendQuizRequest, SendReactionRequest, SendTemplateButtonDto, SendTemplateRequest,
@@ -111,11 +118,10 @@ pub async fn send_text(
         .await
         .map_err(|e| ApiError::Internal(format!("send_text failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -178,11 +184,10 @@ pub async fn react(
         .await
         .map_err(|e| ApiError::Internal(format!("react failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -245,11 +250,10 @@ pub async fn edit(
         .await
         .map_err(|e| ApiError::Internal(format!("edit failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -316,11 +320,10 @@ pub async fn delete(
         .await
         .map_err(|e| ApiError::Internal(format!("delete failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -494,11 +497,10 @@ pub async fn send_poll(
         .await
         .map_err(|e| ApiError::Internal(format!("send_poll failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: created.send_result().message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(
+        MessageSentResponse::new(created.send_result().message_id.to_string(), chat_str)
+            .with_secret(hex::encode(created.secret().as_bytes())),
+    ))
 }
 
 /// Submit a vote on an existing poll message.
@@ -570,11 +572,10 @@ pub async fn poll_vote(
         .await
         .map_err(|e| ApiError::Internal(format!("poll_vote failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -639,11 +640,10 @@ pub async fn send_location(
         .await
         .map_err(|e| ApiError::Internal(format!("send_location failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -704,11 +704,10 @@ pub async fn send_contact(
         .await
         .map_err(|e| ApiError::Internal(format!("send_contact failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -835,11 +834,10 @@ pub async fn pin_message(
             .map_err(|e| ApiError::Internal(format!("unpin_message failed: {e}")))?
     };
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -1195,11 +1193,10 @@ pub async fn send_template(
         .await
         .map_err(|e| ApiError::Internal(format!("send_template failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 
@@ -1320,11 +1317,10 @@ pub async fn send_carousel(
         .await
         .map_err(|e| ApiError::Internal(format!("send_carousel failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 /// Forward a cached message to another chat.
@@ -1401,11 +1397,10 @@ pub async fn forward_message(
         .await
         .map_err(|e| ApiError::Internal(format!("forward_message failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: to_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        to_str,
+    )))
 }
 
 /// Archive or unarchive a chat.
@@ -1639,7 +1634,7 @@ pub async fn send_list(
     list.description = Some(req.body);
     list.footer_text = req.footer;
     list.button_text = Some(req.button_text);
-    list.list_type = Some(wa::message::list_message::ListType::SINGLE_SELECT.into());
+    list.list_type = Some(wa::message::list_message::ListType::SINGLE_SELECT);
     list.sections = sections;
 
     let mut msg = wa::Message::default();
@@ -1651,11 +1646,10 @@ pub async fn send_list(
         .await
         .map_err(|e| ApiError::Internal(format!("send_list failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 /// Create and send a calendar event message.
@@ -1707,9 +1701,16 @@ pub async fn send_event(
     let chat_str = chat_jid.to_string();
     auth.require_jid_access(&chat_str)?;
 
-    let location = req.location_name.map(|name| {
+    let has_location = req.location_name.is_some()
+        || req.location_latitude.is_some()
+        || req.location_longitude.is_some()
+        || req.location_address.is_some();
+    let location = has_location.then(|| {
         let mut loc = wa::message::LocationMessage::default();
-        loc.name = Some(name);
+        loc.name = req.location_name;
+        loc.degrees_latitude = req.location_latitude;
+        loc.degrees_longitude = req.location_longitude;
+        loc.address = req.location_address;
         loc
     });
     let params = EventCreationParams::builder()
@@ -1719,6 +1720,7 @@ pub async fn send_event(
         .maybe_end_time(req.end_time)
         .maybe_join_link(req.join_link)
         .maybe_location(location)
+        .is_scheduled_call(req.is_scheduled_call)
         .extra_guests_allowed(req.extra_guests_allowed)
         .build();
 
@@ -1729,11 +1731,10 @@ pub async fn send_event(
         .await
         .map_err(|e| ApiError::Internal(format!("send_event failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.send_result().message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(
+        MessageSentResponse::new(res.send_result().message_id.to_string(), chat_str)
+            .with_secret(hex::encode(res.secret().as_bytes())),
+    ))
 }
 
 /// Generate a new WhatsApp message ID without sending a message.
@@ -1954,11 +1955,10 @@ pub async fn send_live_location(
         .await
         .map_err(|e| ApiError::Internal(format!("send_live_location failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
 }
 
 /// Create and send a quiz poll with a designated correct answer.
@@ -2014,11 +2014,10 @@ pub async fn send_quiz(
         .await
         .map_err(|e| ApiError::BadRequest(format!("send_quiz failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: created.send_result().message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
-    }))
+    Ok(Json(
+        MessageSentResponse::new(created.send_result().message_id.to_string(), chat_str)
+            .with_secret(hex::encode(created.secret().as_bytes())),
+    ))
 }
 
 /// Send a text message with a custom link preview card.
@@ -2089,9 +2088,228 @@ pub async fn send_link_preview(
         .await
         .map_err(|e| ApiError::Internal(format!("send_link_preview failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse {
-        message_id: res.message_id.to_string(),
-        chat_jid: chat_str,
-        timestamp: Utc::now(),
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
+}
+
+
+fn decode_hex_secret(hex_str: &str) -> Result<Vec<u8>, ApiError> {
+    let bytes = hex::decode(hex_str.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid hex message_secret: {e}")))?;
+    if bytes.len() != 32 {
+        return Err(ApiError::BadRequest(format!(
+            "message_secret must be 32 bytes (64 hex chars), got {} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Respond (RSVP) to an existing calendar event message.
+#[utoipa::path(
+    post,
+    path = "/chat/event/respond",
+    request_body = RespondEventRequest,
+    responses((status = 200, description = "Event RSVP sent", body = MessageSentResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn respond_event(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RespondEventRequest>,
+) -> Result<Json<MessageSentResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesSend)?;
+    state
+        .manager
+        .require_capability(
+            &auth.token.session_id,
+            |s| s.allow_send_messages,
+            "allow_send_messages",
+        )
+        .await?;
+    check_rate_limit(&state, &auth).await?;
+
+    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_str = chat_jid.to_string();
+    auth.require_jid_access(&chat_str)?;
+    let creator_jid = parse_target_jid(&req.event_creator_jid)?;
+    let secret = decode_hex_secret(&req.message_secret)?;
+    let response = match req.response {
+        EventResponseKind::Going => EventResponseType::Going,
+        EventResponseKind::NotGoing => EventResponseType::NotGoing,
+        EventResponseKind::Maybe => EventResponseType::Maybe,
+    };
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let res = client
+        .events()
+        .respond_raw(
+            chat_jid,
+            &req.event_message_id,
+            &creator_jid,
+            &secret,
+            response,
+            req.extra_guest_count,
+        )
+        .await
+        .map_err(|e| ApiError::Internal(format!("respond_event failed: {e}")))?;
+
+    Ok(Json(MessageSentResponse::new(
+        res.message_id.to_string(),
+        chat_str,
+    )))
+}
+
+/// Decrypt an incoming encrypted event RSVP payload using the event's `message_secret`.
+#[utoipa::path(
+    post,
+    path = "/chat/event/decrypt-response",
+    request_body = DecryptEventResponseRequest,
+    responses((status = 200, description = "Decrypted event RSVP", body = DecryptedEventResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn decrypt_event_response(
+    auth: SessionAuth,
+    Json(req): Json<DecryptEventResponseRequest>,
+) -> Result<Json<DecryptedEventResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesRead)?;
+    let secret = decode_hex_secret(&req.message_secret)?;
+    let enc_payload = BASE64
+        .decode(req.enc_payload_b64.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid enc_payload_b64: {e}")))?;
+    let enc_iv = BASE64
+        .decode(req.enc_iv_b64.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid enc_iv_b64: {e}")))?;
+
+    let decrypted = decrypt_event_response_with_secret(
+        &enc_payload,
+        &enc_iv,
+        &secret,
+        &req.event_message_id,
+        &req.event_creator_jid,
+        &req.responder_jid,
+    )
+    .map_err(|e| ApiError::BadRequest(format!("decrypt_event_response failed: {e}")))?;
+
+    let response = match decrypted.response {
+        Some(EventResponseType::Going) => EventResponseKind::Going,
+        Some(EventResponseType::NotGoing) => EventResponseKind::NotGoing,
+        _ => EventResponseKind::Maybe,
+    };
+
+    Ok(Json(DecryptedEventResponse {
+        response,
+        timestamp_ms: decrypted.timestamp_ms,
+        extra_guest_count: decrypted.extra_guest_count,
     }))
+}
+
+/// Decrypt an incoming encrypted poll vote payload using the poll's `message_secret`.
+#[utoipa::path(
+    post,
+    path = "/chat/poll/decrypt-vote",
+    request_body = DecryptPollVoteRequest,
+    responses((status = 200, description = "Decrypted poll vote option hashes", body = DecryptedPollVoteResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn decrypt_poll_vote(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DecryptPollVoteRequest>,
+) -> Result<Json<DecryptedPollVoteResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesRead)?;
+    let secret = decode_hex_secret(&req.message_secret)?;
+    let creator_jid = parse_target_jid(&req.poll_creator_jid)?;
+    let voter_jid = parse_target_jid(&req.voter_jid)?;
+    let enc_payload = BASE64
+        .decode(req.enc_payload_b64.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid enc_payload_b64: {e}")))?;
+    let enc_iv = BASE64
+        .decode(req.enc_iv_b64.trim())
+        .map_err(|e| ApiError::BadRequest(format!("invalid enc_iv_b64: {e}")))?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let hashes = client
+        .polls()
+        .decrypt_vote_raw(
+            PollVoteCiphertext {
+                enc_payload: &enc_payload,
+                enc_iv: &enc_iv,
+            },
+            &secret,
+            &req.poll_message_id,
+            &creator_jid,
+            &voter_jid,
+        )
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("decrypt_poll_vote failed: {e}")))?;
+
+    Ok(Json(DecryptedPollVoteResponse {
+        selected_option_hashes_hex: hashes.into_iter().map(hex::encode).collect(),
+    }))
+}
+
+/// Lock or unlock a chat in WhatsApp app state.
+#[utoipa::path(
+    post,
+    path = "/chat/lock",
+    request_body = LockChatRequest,
+    responses((status = 200, description = "Chat lock updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn lock_chat(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LockChatRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesModify)?;
+    let chat_jid = parse_target_jid(&req.chat_jid)?;
+    auth.require_jid_access(&chat_jid.to_string())?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let actions = client.chat_actions();
+    let res = if req.locked {
+        actions.lock_chat(&chat_jid).await
+    } else {
+        actions.unlock_chat(&chat_jid).await
+    };
+    res.map_err(|e| ApiError::Internal(format!("lock_chat failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+/// Delete a message locally ("delete for me") via WhatsApp app state.
+#[utoipa::path(
+    post,
+    path = "/chat/delete-for-me",
+    request_body = DeleteMessageForMeRequest,
+    responses((status = 200, description = "Message deleted for self", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn delete_message_for_me(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DeleteMessageForMeRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::MessagesModify)?;
+    let chat_jid = parse_target_jid(&req.chat_jid)?;
+    auth.require_jid_access(&chat_jid.to_string())?;
+    let participant = req
+        .participant_jid
+        .as_deref()
+        .map(parse_target_jid)
+        .transpose()?;
+    let msg_id = MessageId::new(&req.message_id)
+        .map_err(|e| ApiError::BadRequest(format!("invalid message_id: {e}")))?;
+    let target = MessageRef::new(&chat_jid, msg_id, participant.as_ref(), req.from_me)
+        .map_err(|e| ApiError::BadRequest(format!("invalid message_ref: {e}")))?;
+
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .chat_actions()
+        .delete_message_for_me(&target, req.delete_media, req.message_timestamp)
+        .await
+        .map_err(|e| ApiError::Internal(format!("delete_message_for_me failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
 }

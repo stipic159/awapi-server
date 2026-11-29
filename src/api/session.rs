@@ -702,3 +702,50 @@ fn s3_to_response(cfg: Option<S3Config>) -> S3ConfigResponse {
         },
     }
 }
+
+
+/// Enable or disable link previews globally in WhatsApp app state settings.
+#[utoipa::path(
+    put,
+    path = "/session/settings/link-previews",
+    request_body = crate::api::dto::LinkPreviewsSettingRequest,
+    responses((status = 200, description = "Link preview setting updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_link_previews_disabled(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::api::dto::LinkPreviewsSettingRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::SessionManage)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .app_state_settings()
+        .set_link_previews_disabled(req.disabled)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_link_previews_disabled failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+/// Trigger a full WhatsApp app-state resynchronization for the current session.
+#[utoipa::path(
+    post,
+    path = "/session/app-state/resync",
+    responses((status = 200, description = "App state resynced", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn resync_app_state(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::SessionManage)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .resync_app_state(
+            [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::Regular],
+            whatsapp_rust::features::AppStateResyncMode::Incremental,
+        )
+        .await
+        .map_err(|e| ApiError::Internal(format!("resync_app_state failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}

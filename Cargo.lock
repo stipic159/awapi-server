@@ -133,7 +133,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awapi-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -147,6 +147,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac 0.12.1",
+ "memory-stats",
  "postcard",
  "rand 0.9.5",
  "reqwest",
@@ -1569,6 +1570,16 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memory-stats"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c73f5c649995a115e1a0220b35e4df0a1294500477f97a91d0660fb5abeb574a"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
 
 [[package]]
 name = "mime"
@@ -3183,6 +3194,7 @@ dependencies = [
  "smoothutf8",
  "stable_deref_trait",
  "yoke",
+ "yoke-derive",
  "zlib-rs",
 ]
 
@@ -3192,6 +3204,7 @@ version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "sha2 0.11.2",
  "syn 3.0.10",
 ]
 
@@ -3428,11 +3441,11 @@ dependencies = [
  "log",
  "scheduled-thread-pool",
  "serde_json",
- "sha2 0.11.2",
  "thiserror 2.0.21",
  "tokio",
  "wacore",
  "wacore-binary",
+ "wacore-derive",
  "waproto",
 ]
 

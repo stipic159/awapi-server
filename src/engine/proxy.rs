@@ -200,6 +200,7 @@ pub fn build_transport(
 }
 
 /// Builds the WebSocket transport factory and `UreqHttpClient`, routing both through `proxy_url` if set.
+#[allow(dead_code)]
 pub fn build_transport_and_http(
     proxy_url: Option<&str>,
 ) -> Result<(TokioWebSocketTransportFactory, UreqHttpClient), ApiError> {

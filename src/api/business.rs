@@ -625,6 +625,7 @@ pub async fn send_product(
         message_id: res.message_id.to_string(),
         chat_jid: chat_str,
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 
@@ -699,5 +700,6 @@ pub async fn send_catalog(
         message_id: res.message_id.to_string(),
         chat_jid: chat_str,
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }

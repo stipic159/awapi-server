@@ -109,6 +109,27 @@ pub struct PollData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EventData {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_link: Option<String>,
+    #[serde(default)]
+    pub is_scheduled_call: bool,
+    #[serde(default)]
+    pub is_canceled: bool,
+    #[serde(default)]
+    pub extra_guests_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct IncomingMessage {
     pub id: String,
     pub session_id: String,
@@ -125,6 +146,8 @@ pub struct IncomingMessage {
     pub media: Option<MediaMeta>,
     pub location: Option<LocationData>,
     pub poll: Option<PollData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -206,9 +229,71 @@ pub struct CallEvent {
     pub timestamp: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EncEventResponseEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub sender_pn: Option<String>,
+    pub event_message_id: String,
+    pub event_creator_jid: Option<String>,
+    pub enc_payload_b64: String,
+    pub enc_iv_b64: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct EncPollVoteEvent {
+    pub session_id: String,
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub sender_pn: Option<String>,
+    pub poll_message_id: String,
+    pub poll_creator_jid: Option<String>,
+    pub enc_payload_b64: String,
+    pub enc_iv_b64: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GroupUpdateEvent {
+    pub session_id: String,
+    pub group_jid: String,
+    pub participant: Option<String>,
+    pub participant_pn: Option<String>,
+    pub action: serde_json::Value,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PresenceEvent {
+    pub session_id: String,
+    pub from_jid: String,
+    pub status: String,
+    pub last_seen: Option<DateTime<Utc>>,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DisappearingModeChangedEvent {
+    pub session_id: String,
+    pub from_jid: String,
+    pub duration: u32,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NewsletterLiveUpdateEvent {
+    pub session_id: String,
+    pub newsletter_jid: String,
+    pub messages: Vec<serde_json::Value>,
+    pub timestamp: DateTime<Utc>,
+}
+
 /// Typed event envelope pushed over WebSocket (`/ws`) and Webhooks.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum AwapiEvent {
     SessionStatus {
         session_id: String,
@@ -225,6 +310,12 @@ pub enum AwapiEvent {
     Receipt(ReceiptEvent),
     ChatPresence(ChatPresenceEvent),
     Call(CallEvent),
+    EventResponse(EncEventResponseEvent),
+    PollVote(EncPollVoteEvent),
+    GroupUpdate(GroupUpdateEvent),
+    Presence(PresenceEvent),
+    DisappearingModeChanged(DisappearingModeChangedEvent),
+    NewsletterLiveUpdate(NewsletterLiveUpdateEvent),
     Lagged {
         skipped: u64,
     },
@@ -242,6 +333,12 @@ impl AwapiEvent {
             Self::Receipt(_) => "receipt",
             Self::ChatPresence(_) => "chat_presence",
             Self::Call(_) => "call",
+            Self::EventResponse(_) => "event_response",
+            Self::PollVote(_) => "poll_vote",
+            Self::GroupUpdate(_) => "group_update",
+            Self::Presence(_) => "presence",
+            Self::DisappearingModeChanged(_) => "disappearing_mode_changed",
+            Self::NewsletterLiveUpdate(_) => "newsletter_live_update",
             Self::Lagged { .. } => "lagged",
         }
     }
@@ -256,6 +353,12 @@ impl AwapiEvent {
             Self::Receipt(r) => Some(&r.chat_jid),
             Self::ChatPresence(p) => Some(&p.chat_jid),
             Self::Call(c) => Some(&c.from_jid),
+            Self::EventResponse(e) => Some(&e.chat_jid),
+            Self::PollVote(p) => Some(&p.chat_jid),
+            Self::GroupUpdate(g) => Some(&g.group_jid),
+            Self::Presence(p) => Some(&p.from_jid),
+            Self::DisappearingModeChanged(d) => Some(&d.from_jid),
+            Self::NewsletterLiveUpdate(n) => Some(&n.newsletter_jid),
             Self::SessionStatus { .. } | Self::Lagged { .. } => None,
         }
     }
@@ -369,6 +472,24 @@ pub struct MessageSentResponse {
     pub message_id: String,
     pub chat_jid: String,
     pub timestamp: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_secret: Option<String>,
+}
+
+impl MessageSentResponse {
+    pub fn new(message_id: impl Into<String>, chat_jid: impl Into<String>) -> Self {
+        Self {
+            message_id: message_id.into(),
+            chat_jid: chat_jid.into(),
+            timestamp: Utc::now(),
+            message_secret: None,
+        }
+    }
+
+    pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
+        self.message_secret = Some(secret.into());
+        self
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1117,7 +1238,15 @@ pub struct SendEventRequest {
     pub start_time: i64,
     pub end_time: Option<i64>,
     pub location_name: Option<String>,
+    #[serde(default)]
+    pub location_latitude: Option<f64>,
+    #[serde(default)]
+    pub location_longitude: Option<f64>,
+    #[serde(default)]
+    pub location_address: Option<String>,
     pub join_link: Option<String>,
+    #[serde(default)]
+    pub is_scheduled_call: bool,
     #[serde(default)]
     pub extra_guests_allowed: bool,
 }
@@ -1624,6 +1753,245 @@ pub struct ChannelFollowerDto {
     pub role: String,
 }
 
+// ============================================================================
+// v0.4.1 DTOs: Event RSVP/Decrypt, Poll Decrypt, Chat Actions, Contacts, Bots, Call Links
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EventResponseKind {
+    Going,
+    NotGoing,
+    Maybe,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RespondEventRequest {
+    pub to: String,
+    pub event_message_id: String,
+    pub event_creator_jid: String,
+    /// 32-byte event message secret as 64 hex chars.
+    pub message_secret: String,
+    pub response: EventResponseKind,
+    #[serde(default)]
+    pub extra_guest_count: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DecryptEventResponseRequest {
+    pub event_message_id: String,
+    pub event_creator_jid: String,
+    pub responder_jid: String,
+    /// 32-byte event message secret as 64 hex chars.
+    pub message_secret: String,
+    pub enc_payload_b64: String,
+    pub enc_iv_b64: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DecryptedEventResponse {
+    pub response: EventResponseKind,
+    pub timestamp_ms: Option<i64>,
+    pub extra_guest_count: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DecryptPollVoteRequest {
+    pub poll_message_id: String,
+    pub poll_creator_jid: String,
+    pub voter_jid: String,
+    /// 32-byte poll message secret as 64 hex chars.
+    pub message_secret: String,
+    pub enc_payload_b64: String,
+    pub enc_iv_b64: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DecryptedPollVoteResponse {
+    pub selected_option_hashes_hex: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LockChatRequest {
+    pub chat_jid: String,
+    pub locked: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DeleteMessageForMeRequest {
+    pub chat_jid: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub from_me: bool,
+    #[serde(default)]
+    pub participant_jid: Option<String>,
+    #[serde(default)]
+    pub delete_media: bool,
+    #[serde(default)]
+    pub message_timestamp: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LinkPreviewsSettingRequest {
+    pub disabled: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SaveContactRequest {
+    pub jid: String,
+    #[serde(default)]
+    pub full_name: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default = "default_true_val")]
+    pub save_on_primary_addressbook: bool,
+}
+
+fn default_true_val() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UserStatusMuteRequest {
+    pub jid: String,
+    pub muted: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UsernameLookupQuery {
+    #[serde(default)]
+    pub username_key: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UsernameLookupResponse {
+    pub status: String,
+    pub jid: Option<String>,
+    pub pn_jid: Option<String>,
+    pub username: Option<String>,
+    pub is_business: bool,
+    pub verified_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OwnUsernameResponse {
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BotDirectoryResponse {
+    pub directory: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CallLinkMediaKind {
+    Audio,
+    Video,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateCallLinkRequest {
+    #[serde(default = "default_call_link_media")]
+    pub media: CallLinkMediaKind,
+}
+
+fn default_call_link_media() -> CallLinkMediaKind {
+    CallLinkMediaKind::Video
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CallLinkResponse {
+    pub token: String,
+    pub url: String,
+    pub media: CallLinkMediaKind,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PreviewCallLinkQuery {
+    pub token_or_url: String,
+    #[serde(default = "default_call_link_media")]
+    pub media: CallLinkMediaKind,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CallLinkPreviewResponse {
+    pub token: String,
+    pub media: CallLinkMediaKind,
+    pub creator_jid: String,
+    pub creator_pn: Option<String>,
+    pub waiting_room_enabled: bool,
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChannelLiveUpdatesResponse {
+    pub ok: bool,
+    pub ttl_seconds: Option<u64>,
+}
+
+// ============================================================================
+// Admin Overview & Memory Telemetry
+// ============================================================================
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ServerMemoryStatsDto {
+    pub rss_bytes: u64,
+    pub virtual_bytes: u64,
+    pub total_sessions_ram_bytes: usize,
+    pub total_sessions_disk_bytes: u64,
+    pub uptime_secs: u64,
+    pub storage_mode: String,
+    pub ws_connections: usize,
+    pub webhook_delivered_total: u64,
+    pub webhook_retried_total: u64,
+    pub webhook_failed_total: u64,
+    pub webhook_dropped_total: u64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SessionMemoryDto {
+    pub signal_bytes: usize,
+    pub appsync_bytes: usize,
+    pub protocol_bytes: usize,
+    pub quote_cache_bytes: usize,
+    pub presence_cache_bytes: usize,
+    pub total_ram_bytes: usize,
+    pub disk_bytes: u64,
+    pub identities_count: usize,
+    pub signal_sessions_count: usize,
+    pub prekeys_count: usize,
+    pub signed_prekeys_count: usize,
+    pub sender_keys_count: usize,
+    pub sync_keys_count: usize,
+    pub mutation_macs_count: usize,
+    pub lid_mappings_count: usize,
+    pub device_lists_count: usize,
+    pub group_metadata_count: usize,
+    pub sent_messages_count: usize,
+    pub msg_secrets_count: usize,
+    pub pending_inbound_count: usize,
+    pub quote_cache_count: usize,
+    pub presence_cache_count: usize,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminSessionOverviewDto {
+    pub record: SessionRecord,
+    pub state: SessionState,
+    pub phone_jid: Option<String>,
+    pub qr_code: Option<String>,
+    pub pair_code: Option<String>,
+    pub offline_sync_completed: bool,
+    pub memory: SessionMemoryDto,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminOverviewResponse {
+    pub server: ServerMemoryStatsDto,
+    pub sessions: Vec<AdminSessionOverviewDto>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,5 +2044,43 @@ mod tests {
             serde_json::from_str(r#"{"name":"My Community"}"#).unwrap();
         assert!(comm.closed);
         assert!(comm.create_general_chat);
+    }
+
+    #[test]
+    fn v041_event_and_feature_dtos_roundtrip() {
+        let ev_req: SendEventRequest = serde_json::from_str(
+            r#"{"to":"120363012345678901@g.us","name":"Sync","start_time":1735689600,"is_scheduled_call":true,"location_latitude":55.75,"location_longitude":37.61}"#,
+        )
+        .unwrap();
+        assert!(ev_req.is_scheduled_call);
+        assert_eq!(ev_req.location_latitude, Some(55.75));
+
+        let rsvp: RespondEventRequest = serde_json::from_str(
+            r#"{"to":"120363012345678901@g.us","event_message_id":"ABC","event_creator_jid":"79991234567@s.whatsapp.net","message_secret":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff","response":"going","extra_guest_count":1}"#,
+        )
+        .unwrap();
+        assert_eq!(rsvp.response, EventResponseKind::Going);
+        assert_eq!(rsvp.extra_guest_count, Some(1));
+
+        let call_link: CreateCallLinkRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(call_link.media, CallLinkMediaKind::Video);
+
+        let sent = MessageSentResponse::new("MSG1", "chat@s.whatsapp.net").with_secret("deadbeef");
+        let json = serde_json::to_value(&sent).unwrap();
+        assert_eq!(json["message_secret"], "deadbeef");
+
+        let ev = AwapiEvent::EventResponse(EncEventResponseEvent {
+            session_id: "s1".into(),
+            chat_jid: "120363012345678901@g.us".into(),
+            sender_jid: "79991234567@s.whatsapp.net".into(),
+            sender_pn: None,
+            event_message_id: "EVT1".into(),
+            event_creator_jid: None,
+            enc_payload_b64: "AAAA".into(),
+            enc_iv_b64: "BBBB".into(),
+            timestamp: Utc::now(),
+        });
+        assert_eq!(ev.event_type(), "event_response");
+        assert_eq!(ev.chat_jid(), Some("120363012345678901@g.us"));
     }
 }

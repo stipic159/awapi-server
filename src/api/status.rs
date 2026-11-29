@@ -91,6 +91,7 @@ pub async fn send_text_status(
         message_id: res.message_id.to_string(),
         chat_jid: "status@broadcast".into(),
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 
@@ -146,6 +147,7 @@ pub async fn send_image_status(
         message_id: res.message_id.to_string(),
         chat_jid: "status@broadcast".into(),
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 
@@ -209,6 +211,7 @@ pub async fn send_video_status(
         message_id: res.message_id.to_string(),
         chat_jid: "status@broadcast".into(),
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 
@@ -259,6 +262,7 @@ pub async fn revoke_status(
         message_id: res.message_id.to_string(),
         chat_jid: "status@broadcast".into(),
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 

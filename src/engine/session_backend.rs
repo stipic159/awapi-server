@@ -113,8 +113,10 @@ impl AwapiSessionBackend {
         sqlite: &whatsapp_rust_sqlite_storage::SqliteStore,
         flush_notify: Option<Arc<Notify>>,
     ) -> anyhow::Result<Self> {
-        let mut mem = SessionMemoryState::default();
-        mem.device = sqlite.load().await?;
+        let mut mem = SessionMemoryState {
+            device: sqlite.load().await?,
+            ..Default::default()
+        };
         for (id, rec) in sqlite.load_all_signed_prekeys().await? {
             mem.signed_prekeys.insert(id, rec);
         }
@@ -156,6 +158,7 @@ impl AwapiSessionBackend {
         &self.session_id
     }
 
+    #[allow(dead_code)]
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
@@ -198,6 +201,203 @@ impl AwapiSessionBackend {
                 self.dirty.store(true, Ordering::Release);
                 Err(err.into())
             }
+        }
+    }
+
+    /// Estimates in-memory heap usage and item counts for this session's state.
+    pub async fn memory_stats(&self) -> SessionBackendMemoryStats {
+        let guard = self.state.lock().await;
+        guard.memory_stats()
+    }
+}
+
+/// Detailed memory and item count breakdown for `AwapiSessionBackend`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionBackendMemoryStats {
+    pub signal_bytes: usize,
+    pub appsync_bytes: usize,
+    pub protocol_bytes: usize,
+    pub total_bytes: usize,
+    pub identities_count: usize,
+    pub signal_sessions_count: usize,
+    pub prekeys_count: usize,
+    pub signed_prekeys_count: usize,
+    pub sender_keys_count: usize,
+    pub sync_keys_count: usize,
+    pub mutation_macs_count: usize,
+    pub lid_mappings_count: usize,
+    pub device_lists_count: usize,
+    pub group_metadata_count: usize,
+    pub sent_messages_count: usize,
+    pub msg_secrets_count: usize,
+    pub pending_inbound_count: usize,
+}
+
+fn map_bucket_bytes<K, V>(len_cap: usize) -> usize {
+    len_cap.saturating_mul(std::mem::size_of::<K>() + std::mem::size_of::<V>() + 8)
+}
+
+impl SessionMemoryState {
+    pub fn memory_stats(&self) -> SessionBackendMemoryStats {
+        let identities_bytes = map_bucket_bytes::<String, [u8; 32]>(self.identities.capacity())
+            + self.identities.keys().map(String::capacity).sum::<usize>();
+        let sessions_bytes = map_bucket_bytes::<String, Vec<u8>>(self.sessions.capacity())
+            + self
+                .sessions
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>();
+        let prekeys_bytes = map_bucket_bytes::<u32, Vec<u8>>(self.prekeys.capacity())
+            + self.prekeys.values().map(Vec::capacity).sum::<usize>();
+        let signed_prekeys_bytes =
+            map_bucket_bytes::<u32, Vec<u8>>(self.signed_prekeys.capacity())
+                + self.signed_prekeys.values().map(Vec::capacity).sum::<usize>();
+        let sender_keys_bytes = map_bucket_bytes::<String, Vec<u8>>(self.sender_keys.capacity())
+            + self
+                .sender_keys
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>();
+        let signal_bytes = identities_bytes
+            + sessions_bytes
+            + prekeys_bytes
+            + signed_prekeys_bytes
+            + sender_keys_bytes;
+
+        let sync_keys_bytes =
+            map_bucket_bytes::<Vec<u8>, AppStateSyncKey>(self.sync_keys.capacity())
+                + self
+                    .sync_keys
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.key_data.capacity())
+                    .sum::<usize>();
+        let versions_bytes = map_bucket_bytes::<String, HashState>(self.versions.capacity())
+            + self.versions.keys().map(String::capacity).sum::<usize>();
+        let mutation_macs_bytes =
+            map_bucket_bytes::<(String, Vec<u8>), Vec<u8>>(self.mutation_macs.capacity())
+                + self
+                    .mutation_macs
+                    .iter()
+                    .map(|((s, k), v)| s.capacity() + k.capacity() + v.capacity())
+                    .sum::<usize>();
+        let appsync_bytes = sync_keys_bytes
+            + versions_bytes
+            + mutation_macs_bytes
+            + self
+                .latest_sync_key_id
+                .as_ref()
+                .map_or(0, Vec::capacity);
+
+        let sender_key_devices_bytes =
+            map_bucket_bytes::<String, HashMap<String, bool>>(self.sender_key_devices.capacity())
+                + self
+                    .sender_key_devices
+                    .iter()
+                    .map(|(k, inner)| {
+                        k.capacity()
+                            + map_bucket_bytes::<String, bool>(inner.capacity())
+                            + inner.keys().map(String::capacity).sum::<usize>()
+                    })
+                    .sum::<usize>();
+        let lid_mappings_bytes =
+            map_bucket_bytes::<String, LidPnMappingEntry>(self.lid_mappings.capacity())
+                + self
+                    .lid_mappings
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.lid.capacity() + v.phone_number.capacity())
+                    .sum::<usize>();
+        let pn_to_lid_bytes = map_bucket_bytes::<String, String>(self.pn_to_lid.capacity())
+            + self
+                .pn_to_lid
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>();
+        let base_keys_bytes =
+            map_bucket_bytes::<(String, String), (Vec<u8>, i64)>(self.base_keys.capacity())
+                + self
+                    .base_keys
+                    .iter()
+                    .map(|((a, b), (v, _))| a.capacity() + b.capacity() + v.capacity())
+                    .sum::<usize>();
+        let device_lists_bytes =
+            map_bucket_bytes::<String, DeviceListRecord>(self.device_lists.capacity())
+                + self
+                    .device_lists
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.user.len() + v.devices.len() * 32)
+                    .sum::<usize>();
+        let group_metadata_bytes =
+            map_bucket_bytes::<String, Vec<u8>>(self.group_metadata.capacity())
+                + self
+                    .group_metadata
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.capacity())
+                    .sum::<usize>();
+        let tc_tokens_bytes = map_bucket_bytes::<String, TcTokenEntry>(self.tc_tokens.capacity())
+            + self
+                .tc_tokens
+                .iter()
+                .map(|(k, v)| k.capacity() + v.token.capacity())
+                .sum::<usize>();
+        let sent_messages_bytes =
+            map_bucket_bytes::<(String, String), (Vec<u8>, i64)>(self.sent_messages.capacity())
+                + self
+                    .sent_messages
+                    .iter()
+                    .map(|((a, b), (v, _))| a.capacity() + b.capacity() + v.capacity())
+                    .sum::<usize>();
+        let pending_inbound_bytes = map_bucket_bytes::<(String, String, String), (Vec<u8>, i64)>(
+            self.pending_inbound.capacity(),
+        ) + self
+            .pending_inbound
+            .iter()
+            .map(|((a, b, c), (v, _))| a.capacity() + b.capacity() + c.capacity() + v.capacity())
+            .sum::<usize>();
+        let msg_secrets_bytes = map_bucket_bytes::<(String, String, String), MsgSecretRow>(
+            self.msg_secrets.capacity(),
+        ) + self
+            .msg_secrets
+            .keys()
+            .map(|(a, b, c)| a.capacity() + b.capacity() + c.capacity())
+            .sum::<usize>();
+
+        let device_bytes = self
+            .device
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<Device>() + 512);
+
+        let protocol_bytes = sender_key_devices_bytes
+            + lid_mappings_bytes
+            + pn_to_lid_bytes
+            + base_keys_bytes
+            + device_lists_bytes
+            + group_metadata_bytes
+            + tc_tokens_bytes
+            + sent_messages_bytes
+            + pending_inbound_bytes
+            + msg_secrets_bytes
+            + device_bytes;
+
+        let total_bytes = signal_bytes + appsync_bytes + protocol_bytes;
+
+        SessionBackendMemoryStats {
+            signal_bytes,
+            appsync_bytes,
+            protocol_bytes,
+            total_bytes,
+            identities_count: self.identities.len(),
+            signal_sessions_count: self.sessions.len(),
+            prekeys_count: self.prekeys.len(),
+            signed_prekeys_count: self.signed_prekeys.len(),
+            sender_keys_count: self.sender_keys.len(),
+            sync_keys_count: self.sync_keys.len(),
+            mutation_macs_count: self.mutation_macs.len(),
+            lid_mappings_count: self.lid_mappings.len(),
+            device_lists_count: self.device_lists.len(),
+            group_metadata_count: self.group_metadata.len(),
+            sent_messages_count: self.sent_messages.len(),
+            msg_secrets_count: self.msg_secrets.len(),
+            pending_inbound_count: self.pending_inbound.len(),
         }
     }
 }

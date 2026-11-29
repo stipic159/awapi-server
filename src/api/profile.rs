@@ -236,3 +236,27 @@ pub async fn delete_profile_picture(
 
     Ok(Json(OkResponse { ok: true }))
 }
+
+
+/// Get the session account's own Meta/WhatsApp username, if configured.
+#[utoipa::path(
+    get,
+    path = "/user/profile/username",
+    responses((status = 200, description = "Own WhatsApp username", body = crate::api::dto::OwnUsernameResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn get_own_username(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::api::dto::OwnUsernameResponse>, ApiError> {
+    auth.require_scope(Scope::SessionRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let own = client
+        .mex()
+        .get_username()
+        .await
+        .map_err(|e| ApiError::Internal(format!("get_username failed: {e}")))?;
+    Ok(Json(crate::api::dto::OwnUsernameResponse {
+        username: own.and_then(|u| u.username),
+    }))
+}

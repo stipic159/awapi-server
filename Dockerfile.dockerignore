@@ -1,9 +1,15 @@
 # Ignore build artifacts, local data, and unrelated sibling directories when building from F:\project
 **/target/
 **/.git/
+**/.idea/
 **/node_modules/
+**/.tmp/
 awapi/awapi-server/data/
 awapi/awapi-server/.env
 awapi/awapi-client/
+awapi/awapi-bot/
+awapi/awapi-multi-bot/
+awapi/awapi-showcase-bot/
+rsbackend/
 probot/
 wuzapi/

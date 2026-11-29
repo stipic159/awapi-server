@@ -653,5 +653,6 @@ pub async fn send_comment(
         message_id: res.message_id.to_string(),
         chat_jid: chat_str,
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }

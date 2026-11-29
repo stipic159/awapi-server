@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use uuid::Uuid;
 use whatsapp_rust::NodeBuilder;
+use whatsapp_rust::voip::CallLinkMedia;
 
-use crate::api::dto::{OkResponse, RejectCallRequest};
+use crate::api::dto::{
+    CallLinkMediaKind, CallLinkPreviewResponse, CallLinkResponse, CreateCallLinkRequest,
+    OkResponse, PreviewCallLinkQuery, RejectCallRequest,
+};
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
 use crate::error::{ApiError, ErrorBody};
@@ -84,4 +88,78 @@ pub async fn reject_call(
         .map_err(|e| ApiError::Internal(format!("reject_call failed: {e}")))?;
 
     Ok(Json(OkResponse { ok: true }))
+}
+
+fn to_wa_call_link_media(kind: CallLinkMediaKind) -> CallLinkMedia {
+    match kind {
+        CallLinkMediaKind::Audio => CallLinkMedia::Audio,
+        CallLinkMediaKind::Video => CallLinkMedia::Video,
+    }
+}
+
+fn from_wa_call_link_media(media: CallLinkMedia) -> CallLinkMediaKind {
+    match media {
+        CallLinkMedia::Audio => CallLinkMediaKind::Audio,
+        CallLinkMedia::Video => CallLinkMediaKind::Video,
+    }
+}
+
+/// Create a WhatsApp voice or video call link.
+#[utoipa::path(
+    post,
+    path = "/call/link",
+    request_body = CreateCallLinkRequest,
+    responses((status = 200, description = "Call link created", body = CallLinkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn create_call_link(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateCallLinkRequest>,
+) -> Result<Json<CallLinkResponse>, ApiError> {
+    auth.require_scope(Scope::CallsManage)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let link = client
+        .voip()
+        .create_call_link(to_wa_call_link_media(req.media))
+        .await
+        .map_err(|e| ApiError::Internal(format!("create_call_link failed: {e}")))?;
+    Ok(Json(CallLinkResponse {
+        url: link.url(),
+        token: link.token,
+        media: from_wa_call_link_media(link.media),
+    }))
+}
+
+/// Preview metadata for a WhatsApp call link token or URL.
+#[utoipa::path(
+    get,
+    path = "/call/link/preview",
+    params(
+        ("token_or_url" = String, Query, description = "Call link token or URL"),
+        ("media" = Option<String>, Query, description = "Media type: audio or video (default video)")
+    ),
+    responses((status = 200, description = "Call link preview", body = CallLinkPreviewResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn preview_call_link(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<PreviewCallLinkQuery>,
+) -> Result<Json<CallLinkPreviewResponse>, ApiError> {
+    auth.require_scope(Scope::CallsManage)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let preview = client
+        .voip()
+        .preview_call_link(&q.token_or_url, to_wa_call_link_media(q.media))
+        .await
+        .map_err(|e| ApiError::Internal(format!("preview_call_link failed: {e}")))?;
+    Ok(Json(CallLinkPreviewResponse {
+        token: preview.token,
+        media: from_wa_call_link_media(preview.media),
+        creator_jid: preview.creator.to_string(),
+        creator_pn: preview.creator_pn.map(|p| p.to_string()),
+        waiting_room_enabled: preview.waiting_room_enabled,
+        is_admin: preview.is_admin,
+    }))
 }

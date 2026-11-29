@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 use crate::config::AppConfig;
 use crate::engine::SessionManager;
@@ -19,4 +20,5 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub rate_limiter: Arc<RateLimiter>,
     pub ws_connections: AtomicUsize,
+    pub started_at: Instant,
 }

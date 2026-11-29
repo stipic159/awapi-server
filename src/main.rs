@@ -66,11 +66,12 @@ async fn main() -> anyhow::Result<()> {
         http,
         rate_limiter,
         ws_connections: AtomicUsize::new(0),
+        started_at: std::time::Instant::now(),
     });
 
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
-    info!(addr = %config.addr, "awapi-server listening (Swagger UI at /docs)");
+    info!(addr = %config.addr, "awapi-server listening (Dashboard at /ui, Swagger UI at /docs)");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

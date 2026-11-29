@@ -1134,6 +1134,28 @@ impl WaSessionStateStore for SqliteControlStore {
         })
         .await
     }
+
+    async fn list_wa_state_sizes(&self) -> Result<std::collections::HashMap<String, u64>, StoreError> {
+        self.run_blocking(move |conn| {
+            #[derive(QueryableByName)]
+            struct Row {
+                #[diesel(sql_type = Text)]
+                session_id: String,
+                #[diesel(sql_type = BigInt)]
+                payload_bytes: i64,
+            }
+            let rows = diesel::sql_query(
+                "SELECT session_id, COALESCE(LENGTH(payload), 0) AS payload_bytes FROM wa_session_state",
+            )
+            .load::<Row>(conn)
+            .map_err(map_diesel_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.session_id, r.payload_bytes.max(0) as u64))
+                .collect())
+        })
+        .await
+    }
 }
 
 #[derive(QueryableByName)]

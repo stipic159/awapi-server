@@ -145,6 +145,7 @@ async fn finish_send_media(
         message_id: res.message_id.to_string(),
         chat_jid: chat_str,
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 

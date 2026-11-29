@@ -497,6 +497,9 @@ pub trait WaSessionStateStore: Send + Sync {
         items: Vec<(String, u32, Vec<u8>)>,
     ) -> Result<(), StoreError>;
     async fn delete_wa_state(&self, session_id: &str) -> Result<(), StoreError>;
+    async fn list_wa_state_sizes(&self) -> Result<std::collections::HashMap<String, u64>, StoreError> {
+        Ok(std::collections::HashMap::new())
+    }
 }
 
 /// Cached chat summary persisted in `awapi.db` for read APIs (`GET /chat/list`, `GET /chat/overview`).

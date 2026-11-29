@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use whatsapp_rust::client::Client;
 use whatsapp_rust::wacore::types::call::CallAction;
@@ -6,9 +8,10 @@ use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::api::dto::{
-    AwapiEvent, CallEvent, ChatPresenceEvent, ChatPresenceKind, IncomingMessage, LocationData,
-    MediaKind, MediaMeta, MessageDeletedEvent, MessageEditedEvent, PollData, ReactionEvent,
-    ReceiptEvent, ReceiptKind,
+    AwapiEvent, CallEvent, ChatPresenceEvent, ChatPresenceKind, DisappearingModeChangedEvent,
+    EncEventResponseEvent, EncPollVoteEvent, EventData, GroupUpdateEvent, IncomingMessage,
+    LocationData, MediaKind, MediaMeta, MessageDeletedEvent, MessageEditedEvent,
+    NewsletterLiveUpdateEvent, PollData, PresenceEvent, ReactionEvent, ReceiptEvent, ReceiptKind,
 };
 use crate::engine::jid::resolve_sender_pn;
 use crate::engine::media::{MediaHandlePayload, encode_media_handle};
@@ -154,6 +157,92 @@ pub async fn convert_event(
                 timestamp: ts,
             }));
         }
+        Event::MissedCall(mc) => {
+            if !settings.process_calls {
+                return out;
+            }
+            let ts = DateTime::<Utc>::from_timestamp(mc.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            out.push(AwapiEvent::Call(CallEvent {
+                session_id: session_id.to_string(),
+                call_id: mc.call_id.clone(),
+                from_jid: mc.from.to_string(),
+                call_creator_jid: None,
+                action: "missed".to_string(),
+                is_video: false,
+                timestamp: ts,
+            }));
+        }
+        Event::CallEndedElsewhere(ce) => {
+            if !settings.process_calls {
+                return out;
+            }
+            let ts = DateTime::<Utc>::from_timestamp(ce.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            out.push(AwapiEvent::Call(CallEvent {
+                session_id: session_id.to_string(),
+                call_id: ce.call_id.clone(),
+                from_jid: ce.from.to_string(),
+                call_creator_jid: None,
+                action: "ended_elsewhere".to_string(),
+                is_video: false,
+                timestamp: ts,
+            }));
+        }
+        Event::GroupUpdate(gu) => {
+            let group_str = gu.group_jid.to_string();
+            if !should_process_chat_jid(settings, &group_str, true) {
+                return out;
+            }
+            let ts = DateTime::<Utc>::from_timestamp(gu.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let action = serde_json::to_value(&gu.action).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::GroupUpdate(GroupUpdateEvent {
+                session_id: session_id.to_string(),
+                group_jid: group_str,
+                participant: gu.participant.as_ref().map(|p| p.to_string()),
+                participant_pn: gu.participant_pn.as_ref().map(|p| p.to_string()),
+                action,
+                timestamp: ts,
+            }));
+        }
+        Event::Presence(pr) => {
+            let last_seen = pr
+                .last_seen
+                .and_then(|t| DateTime::<Utc>::from_timestamp(t.as_secs(), 0));
+            out.push(AwapiEvent::Presence(PresenceEvent {
+                session_id: session_id.to_string(),
+                from_jid: pr.from.to_string(),
+                status: format!("{:?}", pr.status).to_ascii_lowercase(),
+                last_seen,
+                timestamp: Utc::now(),
+            }));
+        }
+        Event::DisappearingModeChanged(dm) => {
+            let ts = DateTime::<Utc>::from_timestamp(dm.setting_timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            out.push(AwapiEvent::DisappearingModeChanged(
+                DisappearingModeChangedEvent {
+                    session_id: session_id.to_string(),
+                    from_jid: dm.from.to_string(),
+                    duration: dm.duration,
+                    timestamp: ts,
+                },
+            ));
+        }
+        Event::NewsletterLiveUpdate(nl) => {
+            let messages = nl
+                .messages
+                .iter()
+                .filter_map(|m| serde_json::to_value(m).ok())
+                .collect();
+            out.push(AwapiEvent::NewsletterLiveUpdate(NewsletterLiveUpdateEvent {
+                session_id: session_id.to_string(),
+                newsletter_jid: nl.newsletter_jid.to_string(),
+                messages,
+                timestamp: Utc::now(),
+            }));
+        }
         _ => {}
     }
 
@@ -161,7 +250,7 @@ pub async fn convert_event(
 }
 
 /// Recursively unwraps `ephemeral`, `view_once`, `edited`, and `document_with_caption` containers.
-pub fn unwrap_wa_message<'a>(mut msg: &'a wa::Message) -> &'a wa::Message {
+pub fn unwrap_wa_message(mut msg: &wa::Message) -> &wa::Message {
     for _ in 0..8 {
         if let Some(inner) = mf_ref(&msg.ephemeral_message).and_then(|f| mf_ref(&f.message)) {
             msg = inner;
@@ -247,6 +336,42 @@ async fn convert_inbound_message(
         return None;
     }
 
+    if let Some(enc_evt) = mf_ref(&msg.enc_event_response_message) {
+        let key = mf_ref(&enc_evt.event_creation_message_key);
+        let event_message_id = key.and_then(|k| k.id.clone()).unwrap_or_default();
+        let event_creator_jid = key.and_then(|k| k.participant.clone());
+        return Some(AwapiEvent::EventResponse(EncEventResponseEvent {
+            session_id: session_id.to_string(),
+            chat_jid,
+            sender_jid,
+            sender_pn,
+            event_message_id,
+            event_creator_jid,
+            enc_payload_b64: BASE64.encode(enc_evt.enc_payload.as_deref().unwrap_or_default()),
+            enc_iv_b64: BASE64.encode(enc_evt.enc_iv.as_deref().unwrap_or_default()),
+            timestamp,
+        }));
+    }
+
+    if let Some(poll_upd) = mf_ref(&msg.poll_update_message)
+        && let Some(vote) = mf_ref(&poll_upd.vote)
+    {
+        let key = mf_ref(&poll_upd.poll_creation_message_key);
+        let poll_message_id = key.and_then(|k| k.id.clone()).unwrap_or_default();
+        let poll_creator_jid = key.and_then(|k| k.participant.clone());
+        return Some(AwapiEvent::PollVote(EncPollVoteEvent {
+            session_id: session_id.to_string(),
+            chat_jid,
+            sender_jid,
+            sender_pn,
+            poll_message_id,
+            poll_creator_jid,
+            enc_payload_b64: BASE64.encode(vote.enc_payload.as_deref().unwrap_or_default()),
+            enc_iv_b64: BASE64.encode(vote.enc_iv.as_deref().unwrap_or_default()),
+            timestamp,
+        }));
+    }
+
     let mut text = extract_text(msg);
     let mut reply_to_id = extract_context_info(msg).and_then(|c| c.stanza_id.clone());
     let mentioned_jids = extract_context_info(msg)
@@ -271,8 +396,25 @@ async fn convert_inbound_message(
                 .collect(),
             selectable_count: p.selectable_options_count.unwrap_or(1),
         });
+    let event = mf_ref(&msg.event_message).map(|ev| EventData {
+        name: ev.name.clone().unwrap_or_default(),
+        description: ev.description.clone(),
+        start_time: ev.start_time,
+        end_time: ev.end_time,
+        join_link: ev.join_link.clone(),
+        is_scheduled_call: ev.is_schedule_call.unwrap_or(false),
+        is_canceled: ev.is_canceled.unwrap_or(false),
+        extra_guests_allowed: ev.extra_guests_allowed.unwrap_or(false),
+        location: mf_ref(&ev.location).map(|loc| LocationData {
+            latitude: loc.degrees_latitude.unwrap_or(0.0),
+            longitude: loc.degrees_longitude.unwrap_or(0.0),
+            name: loc.name.clone(),
+            address: loc.address.clone(),
+        }),
+    });
 
-    if text.is_none() && media.is_none() && location.is_none() && poll.is_none() {
+    if text.is_none() && media.is_none() && location.is_none() && poll.is_none() && event.is_none()
+    {
         return None;
     }
 
@@ -292,6 +434,7 @@ async fn convert_inbound_message(
         media,
         location,
         poll,
+        event,
     }))
 }
 

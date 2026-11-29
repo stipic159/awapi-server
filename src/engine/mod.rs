@@ -34,7 +34,7 @@ use whatsapp_rust_ureq_http_client::UreqHttpClient;
 
 use crate::api::dto::{AwapiEvent, PresenceEntryDto};
 use crate::config::{AppConfig, SessionStorageMode};
-use crate::engine::session_backend::AwapiSessionBackend;
+use crate::engine::session_backend::{AwapiSessionBackend, SessionBackendMemoryStats};
 use crate::error::ApiError;
 use crate::store::{
     CachedMessageRecord, ReadCacheStore, SessionRecord, SessionSettings, SessionStore,
@@ -57,6 +57,7 @@ pub enum SessionState {
 /// Aggregated session counts by lifecycle state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionStatsSnapshot {
+    #[allow(dead_code)]
     pub total: usize,
     pub connected: usize,
     pub connecting: usize,
@@ -75,6 +76,29 @@ pub struct SessionRuntimeStatus {
     pub phone_jid: Option<String>,
     pub qr_code: Option<String>,
     pub pair_code: Option<String>,
+}
+
+/// Combined RAM and disk usage snapshot for a single session.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMemoryReport {
+    pub backend: SessionBackendMemoryStats,
+    pub quote_cache_count: usize,
+    pub quote_cache_bytes: usize,
+    pub presence_cache_count: usize,
+    pub presence_cache_bytes: usize,
+    pub total_ram_bytes: usize,
+    pub disk_bytes: u64,
+}
+
+/// Live runtime and memory snapshot for a registered session slot.
+#[derive(Debug, Clone)]
+pub struct SessionSlotSnapshot {
+    pub state: SessionState,
+    pub phone_jid: Option<String>,
+    pub qr_code: Option<String>,
+    pub pair_code: Option<String>,
+    pub offline_sync_completed: bool,
+    pub memory: SessionMemoryReport,
 }
 
 struct ActiveRuntime {
@@ -354,8 +378,10 @@ impl SessionManager {
     pub async fn stats(&self) -> SessionStatsSnapshot {
         let slots: Vec<Arc<RwLock<SessionSlot>>> =
             self.slots.read().await.values().cloned().collect();
-        let mut snap = SessionStatsSnapshot::default();
-        snap.total = slots.len();
+        let mut snap = SessionStatsSnapshot {
+            total: slots.len(),
+            ..Default::default()
+        };
         for slot in slots {
             match slot.read().await.state {
                 SessionState::Connected => snap.connected += 1,
@@ -398,6 +424,107 @@ impl SessionManager {
             qr_code: guard.qr_code.clone(),
             pair_code: guard.pair_code.clone(),
         })
+    }
+
+    /// Collects live runtime state and memory/disk breakdown for all registered sessions.
+    pub async fn collect_slot_snapshots(&self) -> HashMap<String, SessionSlotSnapshot> {
+        let slots: Vec<(String, Arc<RwLock<SessionSlot>>)> = self
+            .slots
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let disk_sizes = match &self.wa_state_store {
+            Some(store) => store.list_wa_state_sizes().await.unwrap_or_default(),
+            None => HashMap::new(),
+        };
+
+        let mut out = HashMap::with_capacity(slots.len());
+        for (session_id, slot) in slots {
+            let (state, phone_jid, qr_code, pair_code, offline_sync_completed, backend, quote_cache_count, quote_cache_bytes, presence_cache_count, presence_cache_bytes) = {
+                let guard = slot.read().await;
+                let (qc_count, qc_bytes) = guard.quote_cache.as_ref().map_or((0, 0), |qc| {
+                    let entry_bytes: usize = qc
+                        .entries
+                        .iter()
+                        .map(|(id, q)| {
+                            id.capacity()
+                                + std::mem::size_of::<CachedQuote>()
+                                + q.message.encoded_len() as usize
+                        })
+                        .sum();
+                    let overhead = qc.entries.capacity()
+                        * (std::mem::size_of::<String>() + std::mem::size_of::<CachedQuote>() + 8)
+                        + qc.order.capacity() * std::mem::size_of::<String>();
+                    (qc.entries.len(), entry_bytes + overhead)
+                });
+                let pc_count = guard.presence_cache.len();
+                let pc_bytes = guard.presence_cache.capacity()
+                    * (std::mem::size_of::<String>() + std::mem::size_of::<PresenceEntryDto>() + 8)
+                    + guard
+                        .presence_cache
+                        .keys()
+                        .map(String::capacity)
+                        .sum::<usize>();
+
+                (
+                    guard.state,
+                    guard.record.phone_jid.clone(),
+                    guard.qr_code.clone(),
+                    guard.pair_code.clone(),
+                    guard.offline_sync_completed,
+                    guard.backend.clone(),
+                    qc_count,
+                    qc_bytes,
+                    pc_count,
+                    pc_bytes,
+                )
+            };
+
+            let backend_stats = match backend {
+                Some(b) => b.memory_stats().await,
+                None => SessionBackendMemoryStats::default(),
+            };
+
+            let disk_bytes = match self.config.session_storage {
+                SessionStorageMode::Unified => disk_sizes.get(&session_id).copied().unwrap_or(0),
+                SessionStorageMode::Sqlite => {
+                    let db_path = self.config.session_dir(&session_id).join("wa.db");
+                    tokio::fs::metadata(&db_path)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                }
+                SessionStorageMode::Memory => 0,
+            };
+
+            let total_ram_bytes =
+                backend_stats.total_bytes + quote_cache_bytes + presence_cache_bytes;
+
+            out.insert(
+                session_id,
+                SessionSlotSnapshot {
+                    state,
+                    phone_jid,
+                    qr_code,
+                    pair_code,
+                    offline_sync_completed,
+                    memory: SessionMemoryReport {
+                        backend: backend_stats,
+                        quote_cache_count,
+                        quote_cache_bytes,
+                        presence_cache_count,
+                        presence_cache_bytes,
+                        total_ram_bytes,
+                        disk_bytes,
+                    },
+                },
+            );
+        }
+
+        out
     }
 
     /// Ensures a session-level capability in `SessionSettings` is enabled, returning `403 Forbidden` otherwise.
@@ -760,6 +887,7 @@ impl SessionManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_whatsapp_event(
     session_id: &str,
     slot: &Arc<RwLock<SessionSlot>>,

@@ -428,6 +428,7 @@ pub async fn send_channel_text(
         message_id: res.message_id.to_string(),
         chat_jid: chat_str,
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 
@@ -520,6 +521,7 @@ pub async fn send_channel_poll(
         message_id: res.message_id.to_string(),
         chat_jid: chat_str,
         timestamp: Utc::now(),
+        message_secret: None,
     }))
 }
 
@@ -864,4 +866,32 @@ pub async fn get_channel_followers(
             })
             .collect(),
     ))
+}
+
+/// Subscribe to live reaction/vote/forward count updates for a WhatsApp channel.
+#[utoipa::path(
+    post,
+    path = "/channel/live-updates",
+    request_body = ChannelJidBodyRequest,
+    responses((status = 200, description = "Subscribed to channel live updates", body = crate::api::dto::ChannelLiveUpdatesResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn subscribe_channel_live_updates(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChannelJidBodyRequest>,
+) -> Result<Json<crate::api::dto::ChannelLiveUpdatesResponse>, ApiError> {
+    auth.require_scope(Scope::ChannelsRead)?;
+    let jid = parse_channel_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let ttl = client
+        .newsletter()
+        .subscribe_live_updates(jid)
+        .await
+        .map_err(|e| ApiError::Internal(format!("subscribe_live_updates failed: {e}")))?;
+    Ok(Json(crate::api::dto::ChannelLiveUpdatesResponse {
+        ok: true,
+        ttl_seconds: Some(ttl),
+    }))
 }

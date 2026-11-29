@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>awapi-server — Admin Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #1a2234;
+      --border: #27324a;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --cyan: #06b6d4;
+      --pink: #ec4899;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    button, input, select, textarea { font-family: inherit; }
+    .hidden { display: none !important; }
+
+    /* Login */
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }
+    .login-card h1 { margin: 0 0 6px; font-size: 20px; }
+    .login-card p { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+
+    /* Inputs & Buttons */
+    label.field { display: block; margin-bottom: 14px; font-size: 13px; color: var(--muted); }
+    label.field span { display: block; margin-bottom: 6px; color: var(--text); font-weight: 500; }
+    input[type="text"], input[type="password"], input[type="number"], select {
+      width: 100%;
+      padding: 9px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: #232d45; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-danger { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.4); color: #fca5a5; }
+    .btn-danger:hover { background: rgba(239,68,68,0.25); }
+    .btn-success { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.4); color: #6ee7b7; }
+    .btn-success:hover { background: rgba(16,185,129,0.25); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    /* App Layout */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .brand-tag {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(99,102,241,0.18);
+      color: #a5b4fc;
+      border: 1px solid rgba(99,102,241,0.35);
+    }
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(18,24,38,0.55);
+    }
+    .stat-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 14px;
+    }
+    .stat-box .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-box .val { font-size: 17px; font-weight: 700; margin-top: 2px; }
+    .stat-box .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      min-height: calc(100vh - 140px);
+    }
+    @media (max-width: 900px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+    .sidebar {
+      border-right: 1px solid var(--border);
+      padding: 14px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .session-card {
+      padding: 11px 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .session-card:hover { border-color: #3b4b6e; }
+    .session-card.active { border-color: var(--accent); background: rgba(99,102,241,0.08); }
+    .session-card .row1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .session-card .name { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .session-card .meta { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; justify-content: space-between; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .st-connected { background: rgba(16,185,129,0.14); color: #6ee7b7; border-color: rgba(16,185,129,0.35); }
+    .st-connected .dot { background: var(--green); }
+    .st-connecting, .st-qr_pending, .st-pair_code_pending { background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.35); }
+    .st-connecting .dot, .st-qr_pending .dot, .st-pair_code_pending .dot { background: var(--amber); }
+    .st-disconnected, .st-logged_out { background: rgba(148,163,184,0.12); color: var(--muted); border-color: var(--border); }
+    .st-disconnected .dot, .st-logged_out .dot { background: var(--muted); }
+
+    .main { padding: 20px; overflow-x: auto; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .panel h3 { margin: 0 0 12px; font-size: 15px; }
+
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 16px; flex-wrap: wrap; }
+    .tab-btn {
+      padding: 9px 14px;
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+
+    /* Memory Bar & Table */
+    .mem-bar {
+      height: 14px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+      margin: 10px 0 14px;
+    }
+    .mem-seg { height: 100%; transition: width 0.25s; }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    code { background: var(--bg); padding: 2px 6px; border-radius: 5px; font-size: 12px; border: 1px solid var(--border); }
+
+    /* Toggles */
+    .perm-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 10px;
+    }
+    .perm-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .perm-item .ptitle { font-size: 13px; font-weight: 600; }
+    .perm-item .pdesc { font-size: 11px; color: var(--muted); }
+    .switch {
+      position: relative;
+      width: 40px;
+      height: 22px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: #2b354b;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .slider:before {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 3px;
+      bottom: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: 0.2s;
+    }
+    .switch input:checked + .slider { background: var(--accent); }
+    .switch input:checked + .slider:before { transform: translateX(18px); }
+
+    /* Scopes Grid */
+    .scopes-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 6px;
+      margin: 8px 0 14px;
+    }
+    .scope-chip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 5px 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    /* Modal & Toast */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.65);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal {
+      width: 100%;
+      max-width: 480px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      z-index: 60;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    }
+    .error-box {
+      background: rgba(239,68,68,0.14);
+      border: 1px solid rgba(239,68,68,0.4);
+      color: #fca5a5;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 12px;
+    }
+  </style>
+</head>
+<body>
+  <!-- Login View -->
+  <div id="loginView" class="login-wrap">
+    <form id="loginForm" class="login-card">
+      <h1>awapi-server GUI</h1>
+      <p>Введите <code>AWAPI_ADMIN_TOKEN</code> для доступа к панели управления сервером и сессиями.</p>
+      <div id="loginError" class="error-box hidden"></div>
+      <label class="field">
+        <span>Admin Token</span>
+        <input id="tokenInput" type="password" placeholder="Bearer token..." required />
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);margin-bottom:16px;cursor:pointer;">
+        <input id="rememberCheck" type="checkbox" /> Запомнить токен в localStorage
+      </label>
+      <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;">Войти</button>
+    </form>
+  </div>
+
+  <!-- Dashboard View -->
+  <div id="appView" class="hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span>awapi-server</span>
+        <span class="brand-tag" id="storageModeTag">unified</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
+          <input id="autoRefreshCheck" type="checkbox" checked /> Автообновление (3с)
+        </label>
+        <button class="btn btn-sm" id="refreshBtn">Обновить</button>
+        <button class="btn btn-sm" id="proxyPoolBtn">Proxy Pool</button>
+        <a class="btn btn-sm" href="/docs" target="_blank" style="text-decoration:none;">Swagger</a>
+        <button class="btn btn-sm btn-danger" id="logoutBtn">Выйти</button>
+      </div>
+    </header>
+
+    <section class="stats-strip" id="serverStatsStrip"></section>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong style="font-size:13px;color:var(--muted);text-transform:uppercase;">Сессии</strong>
+          <button class="btn btn-primary btn-sm" id="newSessionBtn">+ Сессия</button>
+        </div>
+        <div id="sessionsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </aside>
+
+      <main class="main" id="mainArea">
+        <div class="panel" style="color:var(--muted);">Выберите сессию слева или создайте новую.</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- New Session Modal -->
+  <div id="newSessionModal" class="modal-backdrop hidden">
+    <form id="newSessionForm" class="modal">
+      <h3 style="margin-top:0;">Создать WhatsApp-сессию</h3>
+      <label class="field"><span>Имя сессии</span><input id="nsName" type="text" placeholder="support-line" required /></label>
+      <label class="field"><span>Proxy URL (опционально)</span><input id="nsProxy" type="text" placeholder="socks5://user:pass@host:port" /></label>
+      <label class="field"><span>Webhook URL (опционально)</span><input id="nsWebhook" type="text" placeholder="https://example.com/webhook" /></label>
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:16px;">
+        <input id="nsAutoConnect" type="checkbox" checked /> Auto-connect при старте
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="btn" id="nsCancel">Отмена</button>
+        <button type="submit" class="btn btn-primary">Создать</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Proxy Pool Modal -->
+  <div id="proxyPoolModal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:640px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <h3 style="margin:0;">Глобальный Proxy Pool</h3>
+        <button class="btn btn-sm" id="ppClose">Закрыть</button>
+      </div>
+      <form id="addProxyForm" style="display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:8px;margin-bottom:14px;">
+        <input id="ppUrl" type="text" placeholder="socks5://host:port" required />
+        <input id="ppRegion" type="text" placeholder="region" />
+        <input id="ppLabel" type="text" placeholder="label" />
+        <button type="submit" class="btn btn-primary btn-sm">Добавить</button>
+      </form>
+      <div id="proxyPoolTable"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const ALL_SCOPES = [
+      "*", "session:read", "session:manage",
+      "messages:read", "messages:send", "messages:modify",
+      "media:read", "media:upload",
+      "groups:read", "groups:manage",
+      "contacts:read", "contacts:manage",
+      "calls:manage", "labels:read", "labels:manage",
+      "channels:read", "channels:manage",
+      "status:send", "profile:manage",
+      "business:read", "business:manage",
+      "community:read", "community:manage"
+    ];
+
+    const PERMISSION_GROUPS = [
+      {
+        title: "Разрешения (Capabilities)",
+        items: [
+          ["allow_send_messages", "Отправка сообщений", "Разрешить отправку текста, медиа, реакций, опросов"],
+          ["allow_groups_manage", "Управление группами", "Создание, редактирование и участники групп"],
+          ["allow_contacts_manage", "Управление контактами", "Блокировка, сохранение и удаление контактов"],
+          ["allow_business_manage", "Бизнес-профиль", "Редактирование бизнес-профиля и быстрых ответов"],
+        ]
+      },
+      {
+        title: "Обработка событий (Incoming)",
+        items: [
+          ["process_incoming_messages", "Входящие сообщения", "Принимать и слать в WS/Webhook входящие сообщения"],
+          ["process_stories", "Истории / Статусы", "Обрабатывать status@broadcast"],
+          ["process_receipts", "Статусы доставки/прочтения", "Эмитить delivery/read/played receipts"],
+          ["process_presence", "Присутствие (typing)", "Эмитить события набора текста/онлайна"],
+          ["process_calls", "Звонки", "Обрабатывать входящие звонки"],
+        ]
+      },
+      {
+        title: "Фильтры и движок (Filters & Sync)",
+        items: [
+          ["ignore_from_me", "Игнорировать свои", "Не эмитить сообщения от своего аккаунта"],
+          ["ignore_groups", "Игнорировать группы", "Фильтровать события из групповых чатов"],
+          ["ignore_broadcasts", "Игнорировать каналы/рассылки", "Фильтровать @newsletter и @broadcast"],
+          ["auto_connect", "Auto-connect", "Автоматически подключать сессию при старте сервера"],
+          ["always_online", "Всегда онлайн", "Отправлять available presence при подключении"],
+          ["auto_reject_calls", "Авто-сброс звонков", "Автоматически отклонять входящие звонки"],
+          ["sync_history", "Синхронизация истории", "Загружать HistorySync при подключении"],
+          ["emit_offline_history", "Оффлайн-история", "Эмитить события, пришедшие до OfflineSyncCompleted"],
+          ["store_message_history", "Кэш сообщений в БД", "Сохранять сообщения/чаты в awapi.db для read API"],
+        ]
+      }
+    ];
+
+    const WEBHOOK_EVENTS = [
+      "message", "receipt", "presence", "call", "session_status",
+      "group_update", "history_sync", "poll_vote", "event_response"
+    ];
+
+    let adminToken = localStorage.getItem("awapi_admin_token") || sessionStorage.getItem("awapi_admin_token") || "";
+    let overviewData = null;
+    let selectedSessionId = null;
+    let activeTab = "overview";
+    let sessionTokens = [];
+    let lastCreatedRawToken = null;
+    let refreshTimer = null;
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.remove("hidden");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add("hidden"), 2600);
+    }
+
+    function fmtBytes(b) {
+      if (!b || b <= 0) return "0 B";
+      const units = ["B", "KB", "MB", "GB"];
+      let i = 0, v = b;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
+    }
+
+    function fmtUptime(s) {
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+      return `${h}ч ${m}м ${sec}с`;
+    }
+
+    function esc(str) {
+      return String(str ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "Authorization": `Bearer ${adminToken}` }, opts.headers || {});
+      if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+      const res = await fetch(path, { ...opts, headers });
+      if (res.status === 401) {
+        logout();
+        throw new Error("Неверный Admin Token (401)");
+      }
+      if (res.status === 204) return null;
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+      if (!res.ok) {
+        const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
+        throw new Error(msg);
+      }
+      return data;
+    }
+
+    function logout() {
+      adminToken = "";
+      localStorage.removeItem("awapi_admin_token");
+      sessionStorage.removeItem("awapi_admin_token");
+      clearInterval(refreshTimer);
+      document.getElementById("appView").classList.add("hidden");
+      document.getElementById("loginView").classList.remove("hidden");
+    }
+
+    async function loadOverview() {
+      overviewData = await api("/admin/overview");
+      if (!selectedSessionId && overviewData.sessions.length > 0) {
+        selectedSessionId = overviewData.sessions[0].record.id;
+      }
+      if (selectedSessionId && !overviewData.sessions.some(s => s.record.id === selectedSessionId)) {
+        selectedSessionId = overviewData.sessions[0]?.record.id || null;
+      }
+      renderServerStats();
+      renderSessionsList();
+      if (activeTab === "tokens" && selectedSessionId) {
+        sessionTokens = await api(`/admin/sessions/${selectedSessionId}/tokens`);
+      }
+      renderMain();
+    }
+
+    function renderServerStats() {
+      const s = overviewData.server;
+      const total = overviewData.sessions.length;
+      const connected = overviewData.sessions.filter(x => x.state === "connected").length;
+      document.getElementById("storageModeTag").textContent = s.storage_mode;
+      document.getElementById("serverStatsStrip").innerHTML = `
+        <div class="stat-box"><div class="lbl">Процесс RSS</div><div class="val">${fmtBytes(s.rss_bytes)}</div><div class="sub">Virtual: ${fmtBytes(s.virtual_bytes)}</div></div>
+        <div class="stat-box"><div class="lbl">RAM сессий</div><div class="val">${fmtBytes(s.total_sessions_ram_bytes)}</div><div class="sub">Диск/снапшоты: ${fmtBytes(s.total_sessions_disk_bytes)}</div></div>
+        <div class="stat-box"><div class="lbl">Сессии</div><div class="val">${connected} / ${total}</div><div class="sub">подключено</div></div>
+        <div class="stat-box"><div class="lbl">WebSocket / Webhook</div><div class="val">${s.ws_connections} WS</div><div class="sub">WH ok: ${s.webhook_delivered_total} · err: ${s.webhook_failed_total}</div></div>
+        <div class="stat-box"><div class="lbl">Аптайм</div><div class="val">${fmtUptime(s.uptime_secs)}</div><div class="sub">Режим: ${esc(s.storage_mode)}</div></div>
+      `;
+    }
+
+    function renderSessionsList() {
+      const list = document.getElementById("sessionsList");
+      if (overviewData.sessions.length === 0) {
+        list.innerHTML = `<div style="color:var(--muted);font-size:13px;">Нет сессий</div>`;
+        return;
+      }
+      list.innerHTML = overviewData.sessions.map(s => `
+        <div class="session-card ${s.record.id === selectedSessionId ? "active" : ""}" onclick="selectSession('${esc(s.record.id)}')">
+          <div class="row1">
+            <span class="name">${esc(s.record.name)}</span>
+            <span class="badge st-${esc(s.state)}"><span class="dot"></span>${esc(s.state)}</span>
+          </div>
+          <div class="meta">
+            <span>${esc(s.phone_jid || s.record.id.slice(0, 14))}</span>
+            <strong>${fmtBytes(s.memory.total_ram_bytes)}</strong>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    window.selectSession = async (id) => {
+      selectedSessionId = id;
+      lastCreatedRawToken = null;
+      renderSessionsList();
+      if (activeTab === "tokens") {
+        sessionTokens = await api(`/admin/sessions/${id}/tokens`);
+      }
+      renderMain();
+    };
+
+    window.switchTab = async (tab) => {
+      activeTab = tab;
+      if (tab === "tokens" && selectedSessionId) {
+        sessionTokens = await api(`/admin/sessions/${selectedSessionId}/tokens`);
+      }
+      renderMain();
+    };
+
+    function renderMain() {
+      const main = document.getElementById("mainArea");
+      const s = overviewData.sessions.find(x => x.record.id === selectedSessionId);
+      if (!s) {
+        main.innerHTML = `<div class="panel" style="color:var(--muted);">Выберите сессию слева или создайте новую.</div>`;
+        return;
+      }
+
+      const header = `
+        <div class="panel" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <h2 style="margin:0;font-size:18px;">${esc(s.record.name)}</h2>
+              <span class="badge st-${esc(s.state)}"><span class="dot"></span>${esc(s.state)}</span>
+            </div>
+            <div style="font-size:12px;color:var(--muted);margin-top:4px;">
+              ID: <code>${esc(s.record.id)}</code> ${s.phone_jid ? `· JID: <code>${esc(s.phone_jid)}</code>` : ""}
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-success btn-sm" onclick="sessionAction('${esc(s.record.id)}','connect')">Connect</button>
+            <button class="btn btn-sm" onclick="sessionAction('${esc(s.record.id)}','disconnect')">Disconnect</button>
+            <button class="btn btn-danger btn-sm" onclick="sessionAction('${esc(s.record.id)}','logout')">Logout</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteSession('${esc(s.record.id)}')">Удалить</button>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab-btn ${activeTab === "overview" ? "active" : ""}" onclick="switchTab('overview')">Обзор и память</button>
+          <button class="tab-btn ${activeTab === "permissions" ? "active" : ""}" onclick="switchTab('permissions')">Разрешения</button>
+          <button class="tab-btn ${activeTab === "tokens" ? "active" : ""}" onclick="switchTab('tokens')">Токены и права</button>
+          <button class="tab-btn ${activeTab === "network" ? "active" : ""}" onclick="switchTab('network')">Прокси и вебхуки</button>
+        </div>
+      `;
+
+      let body = "";
+      if (activeTab === "overview") body = renderOverviewTab(s);
+      if (activeTab === "permissions") body = renderPermissionsTab(s);
+      if (activeTab === "tokens") body = renderTokensTab(s);
+      if (activeTab === "network") body = renderNetworkTab(s);
+
+      main.innerHTML = header + body;
+    }
+
+    function renderOverviewTab(s) {
+      const m = s.memory;
+      const tot = Math.max(m.total_ram_bytes, 1);
+      const pct = v => ((v / tot) * 100).toFixed(2);
+
+      const pairingHtml = (s.qr_code || s.pair_code || s.state === "qr_pending" || s.state === "disconnected") ? `
+        <div class="panel">
+          <h3>Подключение и Pairing</h3>
+          ${s.qr_code ? `<div style="margin-bottom:10px;"><div style="font-size:12px;color:var(--muted);margin-bottom:4px;">QR Payload:</div><code style="display:block;word-break:break-all;padding:10px;">${esc(s.qr_code)}</code></div>` : ""}
+          ${s.pair_code ? `<div style="margin-bottom:10px;">Pair Code: <strong style="font-size:18px;letter-spacing:2px;color:var(--green);">${esc(s.pair_code)}</strong></div>` : ""}
+          <form onsubmit="requestPairCode(event, '${esc(s.record.id)}')" style="display:flex;gap:8px;max-width:360px;">
+            <input id="pairPhoneInput" type="text" placeholder="Номер телефона (напр. 79991234567)" required />
+            <button type="submit" class="btn btn-primary btn-sm">Pair Code</button>
+          </form>
+        </div>
+      ` : "";
+
+      return `
+        ${pairingHtml}
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
+            <h3 style="margin:0;">Память сессии: ${fmtBytes(m.total_ram_bytes)} RAM · ${fmtBytes(m.disk_bytes)} на диске</h3>
+            <span style="font-size:12px;color:var(--muted);">OfflineSync: ${s.offline_sync_completed ? "да" : "нет"}</span>
+          </div>
+          <div class="mem-bar">
+            <div class="mem-seg" style="width:${pct(m.signal_bytes)}%;background:var(--accent)" title="Signal"></div>
+            <div class="mem-seg" style="width:${pct(m.appsync_bytes)}%;background:var(--cyan)" title="AppSync"></div>
+            <div class="mem-seg" style="width:${pct(m.protocol_bytes)}%;background:var(--amber)" title="Protocol"></div>
+            <div class="mem-seg" style="width:${pct(m.quote_cache_bytes)}%;background:var(--green)" title="Quote Cache"></div>
+            <div class="mem-seg" style="width:${pct(m.presence_cache_bytes)}%;background:var(--pink)" title="Presence Cache"></div>
+          </div>
+          <div class="legend">
+            <span><i class="swatch" style="background:var(--accent)"></i>Signal: ${fmtBytes(m.signal_bytes)}</span>
+            <span><i class="swatch" style="background:var(--cyan)"></i>AppSync: ${fmtBytes(m.appsync_bytes)}</span>
+            <span><i class="swatch" style="background:var(--amber)"></i>Protocol: ${fmtBytes(m.protocol_bytes)}</span>
+            <span><i class="swatch" style="background:var(--green)"></i>Quote Cache: ${fmtBytes(m.quote_cache_bytes)}</span>
+            <span><i class="swatch" style="background:var(--pink)"></i>Presence Cache: ${fmtBytes(m.presence_cache_bytes)}</span>
+          </div>
+          <table>
+            <thead><tr><th>Структура в памяти</th><th>Записей</th><th>Категория</th></tr></thead>
+            <tbody>
+              <tr><td>Signal Sessions / Identities</td><td>${m.signal_sessions_count} / ${m.identities_count}</td><td>Signal (${fmtBytes(m.signal_bytes)})</td></tr>
+              <tr><td>Prekeys / Signed Prekeys / Sender Keys</td><td>${m.prekeys_count} / ${m.signed_prekeys_count} / ${m.sender_keys_count}</td><td>Signal</td></tr>
+              <tr><td>AppSync Keys / Mutation MACs</td><td>${m.sync_keys_count} / ${m.mutation_macs_count}</td><td>AppSync (${fmtBytes(m.appsync_bytes)})</td></tr>
+              <tr><td>Sent Messages / Msg Secrets / Pending Inbound</td><td>${m.sent_messages_count} / ${m.msg_secrets_count} / ${m.pending_inbound_count}</td><td>Protocol (${fmtBytes(m.protocol_bytes)})</td></tr>
+              <tr><td>Groups / Device Lists / LID Mappings</td><td>${m.group_metadata_count} / ${m.device_lists_count} / ${m.lid_mappings_count}</td><td>Protocol</td></tr>
+              <tr><td>Quote Cache / Presence Cache</td><td>${m.quote_cache_count} / ${m.presence_cache_count}</td><td>Runtime Caches</td></tr>
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderPermissionsTab(s) {
+      const cfg = s.record.settings || {};
+      return PERMISSION_GROUPS.map(g => `
+        <div class="panel">
+          <h3>${esc(g.title)}</h3>
+          <div class="perm-grid">
+            ${g.items.map(([key, title, desc]) => `
+              <div class="perm-item">
+                <div>
+                  <div class="ptitle">${esc(title)}</div>
+                  <div class="pdesc"><code>${esc(key)}</code> — ${esc(desc)}</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" ${cfg[key] ? "checked" : ""} onchange="toggleSetting('${esc(s.record.id)}', '${esc(key)}', this.checked)" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderTokensTab(s) {
+      const rawBanner = lastCreatedRawToken ? `
+        <div class="panel" style="border-color:var(--green);background:rgba(16,185,129,0.08);">
+          <strong>Новый токен создан (показывается один раз):</strong>
+          <div style="margin-top:6px;display:flex;gap:8px;align-items:center;">
+            <code style="flex:1;padding:8px;word-break:break-all;">${esc(lastCreatedRawToken)}</code>
+            <button class="btn btn-sm" onclick="navigator.clipboard.writeText('${esc(lastCreatedRawToken)}');showToast('Скопировано')">Копировать</button>
+          </div>
+        </div>
+      ` : "";
+
+      return `
+        ${rawBanner}
+        <div class="panel">
+          <h3>Существующие токены (${sessionTokens.length})</h3>
+          <table>
+            <thead><tr><th>Имя</th><th>Префикс</th><th>Scopes</th><th>Ограничения</th><th></th></tr></thead>
+            <tbody>
+              ${sessionTokens.map(t => `
+                <tr>
+                  <td><strong>${esc(t.name)}</strong></td>
+                  <td><code>${esc(t.token_prefix)}...</code></td>
+                  <td>${(t.scopes || []).map(sc => `<code>${esc(sc)}</code>`).join(" ")}</td>
+                  <td style="font-size:12px;color:var(--muted);">
+                    ${t.rate_limit_per_min ? `${t.rate_limit_per_min}/мин ` : ""}
+                    ${t.allowed_jids?.length ? `allow:${t.allowed_jids.length} ` : ""}
+                    ${t.denied_jids?.length ? `deny:${t.denied_jids.length}` : ""}
+                  </td>
+                  <td><button class="btn btn-danger btn-sm" onclick="revokeToken('${esc(s.record.id)}','${esc(t.id)}')">Отозвать</button></td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+        <form class="panel" onsubmit="createToken(event, '${esc(s.record.id)}')">
+          <h3>Выпустить новый токен</h3>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <label class="field"><span>Название</span><input id="tokName" type="text" placeholder="bot-worker" required /></label>
+            <label class="field"><span>Rate limit (req/min, опц.)</span><input id="tokRate" type="number" min="1" placeholder="60" /></label>
+            <label class="field"><span>Allowed JIDs (через запятую)</span><input id="tokAllow" type="text" placeholder="79991234567@s.whatsapp.net" /></label>
+            <label class="field"><span>Denied JIDs (через запятую)</span><input id="tokDeny" type="text" placeholder="" /></label>
+          </div>
+          <div style="font-size:13px;font-weight:500;margin-bottom:6px;">Права (Scopes):</div>
+          <div class="scopes-grid">
+            ${ALL_SCOPES.map(sc => `
+              <label class="scope-chip">
+                <input type="checkbox" name="tokScope" value="${esc(sc)}" ${sc === "*" ? "" : ""} />
+                <span>${esc(sc)}</span>
+              </label>
+            `).join("")}
+          </div>
+          <button type="submit" class="btn btn-primary">Создать токен</button>
+        </form>
+      `;
+    }
+
+    function renderNetworkTab(s) {
+      const r = s.record;
+      const evSet = new Set(r.webhook_events || []);
+      return `
+        <form class="panel" onsubmit="saveNetwork(event, '${esc(r.id)}')">
+          <h3>Прокси</h3>
+          <div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:14px;">
+            <label class="field" style="flex:1;margin:0;"><span>Proxy URL</span><input id="netProxy" type="text" value="${esc(r.proxy_url || "")}" placeholder="socks5://..." /></label>
+            <button type="button" class="btn btn-danger btn-sm" onclick="releaseProxy('${esc(r.id)}')">Сбросить прокси</button>
+          </div>
+          <h3>Webhook</h3>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <label class="field"><span>Webhook URL</span><input id="netWhUrl" type="text" value="${esc(r.webhook_url || "")}" placeholder="https://..." /></label>
+            <label class="field"><span>Webhook Secret</span><input id="netWhSecret" type="text" placeholder="(оставьте пустым, чтобы не менять)" /></label>
+          </div>
+          <div style="font-size:13px;font-weight:500;margin-bottom:6px;">События Webhook:</div>
+          <div class="scopes-grid">
+            ${WEBHOOK_EVENTS.map(ev => `
+              <label class="scope-chip">
+                <input type="checkbox" name="whEvent" value="${esc(ev)}" ${evSet.has(ev) ? "checked" : ""} />
+                <span>${esc(ev)}</span>
+              </label>
+            `).join("")}
+          </div>
+          <button type="submit" class="btn btn-primary">Сохранить настройки</button>
+        </form>
+      `;
+    }
+
+    window.toggleSetting = async (id, key, val) => {
+      try {
+        await api(`/admin/sessions/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ settings: { [key]: val } })
+        });
+        showToast(`${key} = ${val}`);
+        await loadOverview();
+      } catch (e) {
+        showToast(`Ошибка: ${e.message}`);
+        await loadOverview();
+      }
+    };
+
+    window.sessionAction = async (id, action) => {
+      try {
+        await api(`/admin/sessions/${id}/${action}`, { method: "POST" });
+        showToast(`Выполнено: ${action}`);
+        await loadOverview();
+      } catch (e) {
+        showToast(`Ошибка: ${e.message}`);
+      }
+    };
+
+    window.deleteSession = async (id) => {
+      if (!confirm("Удалить сессию и её данные с диска?")) return;
+      try {
+        await api(`/admin/sessions/${id}`, { method: "DELETE" });
+        showToast("Сессия удалена");
+        await loadOverview();
+      } catch (e) {
+        showToast(`Ошибка: ${e.message}`);
+      }
+    };
+
+    window.requestPairCode = async (e, id) => {
+      e.preventDefault();
+      const phone = document.getElementById("pairPhoneInput").value.trim();
+      try {
+        const res = await api(`/admin/sessions/${id}/pair`, {
+          method: "POST",
+          body: JSON.stringify({ phone_number: phone })
+        });
+        showToast(`Pair Code: ${res.pair_code}`);
+        await loadOverview();
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
+    };
+
+    window.createToken = async (e, id) => {
+      e.preventDefault();
+      const scopes = Array.from(document.querySelectorAll('input[name="tokScope"]:checked')).map(x => x.value);
+      const allowRaw = document.getElementById("tokAllow").value.trim();
+      const denyRaw = document.getElementById("tokDeny").value.trim();
+      const rateRaw = document.getElementById("tokRate").value.trim();
+      const payload = {
+        name: document.getElementById("tokName").value.trim(),
+        scopes: scopes.length ? scopes : ["*"],
+        allowed_jids: allowRaw ? allowRaw.split(",").map(s => s.trim()).filter(Boolean) : null,
+        denied_jids: denyRaw ? denyRaw.split(",").map(s => s.trim()).filter(Boolean) : null,
+        rate_limit_per_min: rateRaw ? Number(rateRaw) : null,
+      };
+      try {
+        const res = await api(`/admin/sessions/${id}/tokens`, { method: "POST", body: JSON.stringify(payload) });
+        lastCreatedRawToken = res.token;
+        sessionTokens = await api(`/admin/sessions/${id}/tokens`);
+        renderMain();
+        showToast("Токен создан");
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
+    };
+
+    window.revokeToken = async (id, tokId) => {
+      if (!confirm("Отозвать токен?")) return;
+      try {
+        await api(`/admin/sessions/${id}/tokens/${tokId}`, { method: "DELETE" });
+        sessionTokens = await api(`/admin/sessions/${id}/tokens`);
+        renderMain();
+        showToast("Токен отозван");
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
+    };
+
+    window.saveNetwork = async (e, id) => {
+      e.preventDefault();
+      const proxy = document.getElementById("netProxy").value.trim();
+      const whUrl = document.getElementById("netWhUrl").value.trim();
+      const whSecret = document.getElementById("netWhSecret").value.trim();
+      const whEvents = Array.from(document.querySelectorAll('input[name="whEvent"]:checked')).map(x => x.value);
+      const body = {
+        proxy_url: proxy ? proxy : null,
+        webhook_url: whUrl ? whUrl : null,
+        webhook_events: whEvents
+      };
+      if (whSecret) body.webhook_secret = whSecret;
+      try {
+        await api(`/admin/sessions/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+        showToast("Настройки сохранены");
+        await loadOverview();
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
+    };
+
+    window.releaseProxy = async (id) => {
+      try {
+        await api(`/admin/sessions/${id}/proxy-pool/release`, { method: "POST" });
+        showToast("Прокси сброшен");
+        await loadOverview();
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
+    };
+
+    // Modals & Controls
+    document.getElementById("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errBox = document.getElementById("loginError");
+      errBox.classList.add("hidden");
+      adminToken = document.getElementById("tokenInput").value.trim();
+      try {
+        await loadOverview();
+        if (document.getElementById("rememberCheck").checked) {
+          localStorage.setItem("awapi_admin_token", adminToken);
+        } else {
+          sessionStorage.setItem("awapi_admin_token", adminToken);
+        }
+        document.getElementById("loginView").classList.add("hidden");
+        document.getElementById("appView").classList.remove("hidden");
+        startAutoRefresh();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove("hidden");
+      }
+    });
+
+    function startAutoRefresh() {
+      clearInterval(refreshTimer);
+      refreshTimer = setInterval(() => {
+        if (document.getElementById("autoRefreshCheck").checked && adminToken) {
+          loadOverview().catch(() => {});
+        }
+      }, 3000);
+    }
+
+    document.getElementById("refreshBtn").onclick = () => loadOverview().then(() => showToast("Обновлено"));
+    document.getElementById("logoutBtn").onclick = logout;
+
+    document.getElementById("newSessionBtn").onclick = () => document.getElementById("newSessionModal").classList.remove("hidden");
+    document.getElementById("nsCancel").onclick = () => document.getElementById("newSessionModal").classList.add("hidden");
+    document.getElementById("newSessionForm").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/admin/sessions", {
+          method: "POST",
+          body: JSON.stringify({
+            name: document.getElementById("nsName").value.trim(),
+            proxy_url: document.getElementById("nsProxy").value.trim() || null,
+            webhook_url: document.getElementById("nsWebhook").value.trim() || null,
+            settings: { auto_connect: document.getElementById("nsAutoConnect").checked }
+          })
+        });
+        document.getElementById("newSessionModal").classList.add("hidden");
+        selectedSessionId = res.session.id;
+        showToast("Сессия создана");
+        await loadOverview();
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
+    };
+
+    async function loadProxyPool() {
+      const list = await api("/admin/proxy-pool");
+      document.getElementById("proxyPoolTable").innerHTML = list.length === 0
+        ? `<div style="color:var(--muted);font-size:13px;">Пул прокси пуст</div>`
+        : `<table><thead><tr><th>URL</th><th>Регион</th><th>Метка</th><th></th></tr></thead><tbody>
+          ${list.map(p => `<tr><td><code>${esc(p.url)}</code></td><td>${esc(p.region || "-")}</td><td>${esc(p.label || "-")}</td><td><button class="btn btn-danger btn-sm" onclick="delProxy('${esc(p.id)}')">Удалить</button></td></tr>`).join("")}
+        </tbody></table>`;
+    }
+    window.delProxy = async (id) => {
+      await api(`/admin/proxy-pool/${id}`, { method: "DELETE" });
+      await loadProxyPool();
+      showToast("Прокси удалён");
+    };
+    document.getElementById("proxyPoolBtn").onclick = async () => {
+      document.getElementById("proxyPoolModal").classList.remove("hidden");
+      await loadProxyPool();
+    };
+    document.getElementById("ppClose").onclick = () => document.getElementById("proxyPoolModal").classList.add("hidden");
+    document.getElementById("addProxyForm").onsubmit = async (e) => {
+      e.preventDefault();
+      await api("/admin/proxy-pool", {
+        method: "POST",
+        body: JSON.stringify({
+          url: document.getElementById("ppUrl").value.trim(),
+          region: document.getElementById("ppRegion").value.trim() || null,
+          label: document.getElementById("ppLabel").value.trim() || null,
+        })
+      });
+      document.getElementById("ppUrl").value = "";
+      await loadProxyPool();
+      showToast("Прокси добавлен");
+    };
+
+    if (adminToken) {
+      loadOverview().then(() => {
+        document.getElementById("loginView").classList.add("hidden");
+        document.getElementById("appView").classList.remove("hidden");
+        startAutoRefresh();
+      }).catch(() => logout());
+    }
+  </script>
+</body>
+</html>

@@ -11,6 +11,7 @@ pub mod media;
 pub mod profile;
 pub mod session;
 pub mod status;
+pub mod ui;
 pub mod user;
 pub mod ws;
 
@@ -64,6 +65,12 @@ impl Modify for SecurityAddon {
         admin::list_proxies,
         admin::delete_proxy,
         admin::release_session_proxy,
+        admin::overview,
+        admin::connect_session,
+        admin::disconnect_session,
+        admin::logout_session,
+        admin::session_qr,
+        admin::pair_session,
         session::status,
         session::connect,
         session::disconnect,
@@ -106,6 +113,22 @@ impl Modify for SecurityAddon {
         chat::delete_chat,
         chat::send_list,
         chat::send_event,
+        chat::respond_event,
+        chat::decrypt_event_response,
+        chat::decrypt_poll_vote,
+        chat::lock_chat,
+        chat::delete_message_for_me,
+        session::set_link_previews_disabled,
+        session::resync_app_state,
+        user::save_contact,
+        user::remove_contact,
+        user::set_user_status_mute,
+        user::find_by_username,
+        user::list_bots,
+        profile::get_own_username,
+        channel::subscribe_channel_live_updates,
+        call::create_call_link,
+        call::preview_call_link,
         chat::new_message_id,
         chat::list_chats,
         chat::list_chat_messages,
@@ -352,11 +375,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .route("/ui", get(ui::index))
+        .route("/ui/", get(ui::index))
+        .route("/admin/overview", get(admin::overview))
         .route("/admin/sessions", post(admin::create_session).get(admin::list_sessions))
         .route(
             "/admin/sessions/{id}",
             patch(admin::update_session).delete(admin::delete_session),
         )
+        .route("/admin/sessions/{id}/connect", post(admin::connect_session))
+        .route("/admin/sessions/{id}/disconnect", post(admin::disconnect_session))
+        .route("/admin/sessions/{id}/logout", post(admin::logout_session))
+        .route("/admin/sessions/{id}/qr", get(admin::session_qr))
+        .route("/admin/sessions/{id}/pair", post(admin::pair_session))
         .route(
             "/admin/sessions/{id}/tokens",
             post(admin::create_token).get(admin::list_tokens),
@@ -423,6 +454,31 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/chat/{jid}", delete(chat::delete_chat))
         .route("/chat/send/list", post(chat::send_list))
         .route("/chat/send/event", post(chat::send_event))
+        .route("/chat/event/respond", post(chat::respond_event))
+        .route(
+            "/chat/event/decrypt-response",
+            post(chat::decrypt_event_response),
+        )
+        .route("/chat/poll/decrypt-vote", post(chat::decrypt_poll_vote))
+        .route("/chat/lock", post(chat::lock_chat))
+        .route("/chat/delete-for-me", post(chat::delete_message_for_me))
+        .route(
+            "/session/settings/link-previews",
+            put(session::set_link_previews_disabled),
+        )
+        .route("/session/app-state/resync", post(session::resync_app_state))
+        .route("/user/contact", post(user::save_contact))
+        .route("/user/contact/{jid}", delete(user::remove_contact))
+        .route("/user/status-mute", post(user::set_user_status_mute))
+        .route("/user/by-username/{username}", get(user::find_by_username))
+        .route("/user/bots", get(user::list_bots))
+        .route("/user/profile/username", get(profile::get_own_username))
+        .route(
+            "/channel/live-updates",
+            post(channel::subscribe_channel_live_updates),
+        )
+        .route("/call/link", post(call::create_call_link))
+        .route("/call/link/preview", get(call::preview_call_link))
         .route("/chat/send/live-location", post(chat::send_live_location))
         .route("/chat/send/quiz", post(chat::send_quiz))
         .route("/chat/send/link-preview", post(chat::send_link_preview))
@@ -649,6 +705,7 @@ mod tests {
             http,
             rate_limiter: Arc::new(RateLimiter::new()),
             ws_connections: std::sync::atomic::AtomicUsize::new(0),
+            started_at: std::time::Instant::now(),
         });
         (router(state), dir)
     }
@@ -706,6 +763,22 @@ mod tests {
         assert!(paths.contains_key("/session/s3/test"));
         assert!(paths.contains_key("/admin/sessions/{id}/proxy-pool/release"));
         assert!(paths.contains_key("/call/reject"));
+        assert!(paths.contains_key("/call/link"));
+        assert!(paths.contains_key("/call/link/preview"));
+        assert!(paths.contains_key("/chat/event/respond"));
+        assert!(paths.contains_key("/chat/event/decrypt-response"));
+        assert!(paths.contains_key("/chat/poll/decrypt-vote"));
+        assert!(paths.contains_key("/chat/lock"));
+        assert!(paths.contains_key("/chat/delete-for-me"));
+        assert!(paths.contains_key("/session/settings/link-previews"));
+        assert!(paths.contains_key("/session/app-state/resync"));
+        assert!(paths.contains_key("/user/contact"));
+        assert!(paths.contains_key("/user/contact/{jid}"));
+        assert!(paths.contains_key("/user/status-mute"));
+        assert!(paths.contains_key("/user/by-username/{username}"));
+        assert!(paths.contains_key("/user/bots"));
+        assert!(paths.contains_key("/user/profile/username"));
+        assert!(paths.contains_key("/channel/live-updates"));
         assert!(paths.contains_key("/admin/proxy-pool"));
         assert!(paths.contains_key("/session/pair"));
         assert!(paths.contains_key("/session/capping"));
@@ -1046,5 +1119,218 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri} should be 403");
         }
+    }
+
+    #[tokio::test]
+    async fn admin_gui_and_overview_routes_work() {
+        let (app, _dir) = test_app().await;
+
+        // Embedded GUI is served at /ui
+        let ui_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/ui").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+        let ui_body = to_bytes(ui_resp.into_body(), 1024 * 1024).await.unwrap();
+        let ui_html = String::from_utf8(ui_body.to_vec()).unwrap();
+        assert!(ui_html.contains("awapi-server GUI"));
+
+        // /admin/overview requires AdminAuth
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Create a session and verify /admin/overview returns server & session memory stats
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/sessions")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"GUI Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+        let ov_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/overview")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ov_resp.status(), StatusCode::OK);
+        let ov_bytes = to_bytes(ov_resp.into_body(), 1024 * 1024).await.unwrap();
+        let ov: serde_json::Value = serde_json::from_slice(&ov_bytes).unwrap();
+        assert!(ov["server"]["rss_bytes"].is_number());
+        assert_eq!(ov["sessions"].as_array().unwrap().len(), 1);
+        assert!(ov["sessions"][0]["memory"]["total_ram_bytes"].is_number());
+    }
+
+    #[tokio::test]
+    async fn v0_4_1_routes_scope_and_admin_session_control_work() {
+        let (app, _dir) = test_app().await;
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/sessions")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"v041-test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&created_bytes).unwrap();
+        let session_id = created["session"]["id"].as_str().unwrap();
+
+        // Admin session control routes require AdminAuth
+        let unauth_qr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/admin/sessions/{session_id}/qr"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_qr.status(), StatusCode::UNAUTHORIZED);
+
+        let qr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/admin/sessions/{session_id}/qr"))
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qr_resp.status(), StatusCode::OK);
+
+        let disconnect_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/sessions/{session_id}/disconnect"))
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disconnect_resp.status(), StatusCode::NO_CONTENT);
+
+        for (method, uri, body) in [
+            ("POST", "/admin/sessions/missing/connect", ""),
+            ("POST", "/admin/sessions/missing/disconnect", ""),
+            ("POST", "/admin/sessions/missing/logout", ""),
+            ("GET", "/admin/sessions/missing/qr", ""),
+            ("POST", "/admin/sessions/missing/pair", r#"{"phone_number":"79991234567"}"#),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", "Bearer test-admin-secret");
+            if !body.is_empty() {
+                req = req.header("Content-Type", "application/json");
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri} should be 404");
+        }
+
+        // Scoped token enforcement (403 Forbidden when scope is missing)
+        let ro_tok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/sessions/{session_id}/tokens"))
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"name":"ro","scopes":["session:read"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ro_tok_resp.status(), StatusCode::CREATED);
+        let ro_bytes = to_bytes(ro_tok_resp.into_body(), 1024 * 1024).await.unwrap();
+        let ro_json: serde_json::Value = serde_json::from_slice(&ro_bytes).unwrap();
+        let ro_hdr = format!("Bearer {}", ro_json["token"].as_str().unwrap());
+
+        for (method, uri, body) in [
+            ("POST", "/chat/event/respond", r#"{"to":"7999@s.whatsapp.net","event_message_id":"E1","event_creator_jid":"7999@s.whatsapp.net","message_secret":"c2Vj","response":"going"}"#),
+            ("POST", "/chat/event/decrypt-response", r#"{"event_message_id":"E1","event_creator_jid":"7999@s.whatsapp.net","responder_jid":"7999@s.whatsapp.net","message_secret":"c2Vj","enc_payload_b64":"cGF5","enc_iv_b64":"aXY="}"#),
+            ("POST", "/chat/poll/decrypt-vote", r#"{"poll_message_id":"P1","poll_creator_jid":"7999@s.whatsapp.net","voter_jid":"7999@s.whatsapp.net","message_secret":"c2Vj","enc_payload_b64":"cGF5","enc_iv_b64":"aXY="}"#),
+            ("POST", "/chat/lock", r#"{"chat_jid":"7999@s.whatsapp.net","locked":true}"#),
+            ("POST", "/chat/delete-for-me", r#"{"chat_jid":"7999@s.whatsapp.net","message_id":"M1","from_me":true}"#),
+            ("PUT", "/session/settings/link-previews", r#"{"disabled":true}"#),
+            ("POST", "/session/app-state/resync", "{}"),
+            ("POST", "/user/contact", r#"{"jid":"7999@s.whatsapp.net"}"#),
+            ("DELETE", "/user/contact/7999@s.whatsapp.net", ""),
+            ("POST", "/user/status-mute", r#"{"jid":"7999@s.whatsapp.net","muted":true}"#),
+            ("GET", "/user/by-username/alice", ""),
+            ("GET", "/user/bots", ""),
+            ("POST", "/channel/live-updates", r#"{"jid":"123@newsletter"}"#),
+            ("POST", "/call/link", r#"{"media":"video"}"#),
+            ("GET", "/call/link/preview?token_or_url=tok123&media=video", ""),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", &ro_hdr);
+            if !body.is_empty() {
+                req = req.header("Content-Type", "application/json");
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri} should be 403");
+        }
+
+        // GET /user/profile/username is allowed with session:read and returns 409 when disconnected
+        let username_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/user/profile/username")
+                    .header("Authorization", &ro_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(username_resp.status(), StatusCode::CONFLICT);
     }
 }

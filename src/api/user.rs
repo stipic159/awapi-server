@@ -891,3 +891,193 @@ fn privacy_value_to_str(val: &PrivacyValue) -> String {
         PrivacyValue::Other(s) => s.clone(),
     }
 }
+
+
+/// Save or update a contact in the WhatsApp address book via app state.
+#[utoipa::path(
+    post,
+    path = "/user/contact",
+    request_body = crate::api::dto::SaveContactRequest,
+    responses((status = 200, description = "Contact saved", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn save_contact(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::api::dto::SaveContactRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsManage)?;
+    let jid = parse_target_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .chat_actions()
+        .save_contact(&jid, req.full_name, req.first_name, req.save_on_primary_addressbook)
+        .await
+        .map_err(|e| ApiError::Internal(format!("save_contact failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+/// Remove a contact from the WhatsApp address book via app state.
+#[utoipa::path(
+    delete,
+    path = "/user/contact/{jid}",
+    params(("jid" = String, Path, description = "Contact JID or phone")),
+    responses((status = 200, description = "Contact removed", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn remove_contact(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(jid): Path<String>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsManage)?;
+    let parsed = parse_target_jid(&jid)?;
+    auth.require_jid_access(&parsed.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .chat_actions()
+        .remove_contact(&parsed)
+        .await
+        .map_err(|e| ApiError::Internal(format!("remove_contact failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+/// Mute or unmute status updates from a specific contact.
+#[utoipa::path(
+    post,
+    path = "/user/status-mute",
+    request_body = crate::api::dto::UserStatusMuteRequest,
+    responses((status = 200, description = "User status mute updated", body = OkResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn set_user_status_mute(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::api::dto::UserStatusMuteRequest>,
+) -> Result<Json<OkResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsManage)?;
+    let jid = parse_target_jid(&req.jid)?;
+    auth.require_jid_access(&jid.to_string())?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    client
+        .chat_actions()
+        .set_user_status_mute(&jid, req.muted)
+        .await
+        .map_err(|e| ApiError::Internal(format!("set_user_status_mute failed: {e}")))?;
+    Ok(Json(OkResponse { ok: true }))
+}
+
+/// Look up a WhatsApp account by its Meta username.
+#[utoipa::path(
+    get,
+    path = "/user/by-username/{username}",
+    params(
+        ("username" = String, Path, description = "WhatsApp username (with or without leading @)"),
+        ("username_key" = Option<String>, Query, description = "Optional 4-digit username key")
+    ),
+    responses((status = 200, description = "Username lookup result", body = crate::api::dto::UsernameLookupResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn find_by_username(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+    Path(username): Path<String>,
+    Query(q): Query<crate::api::dto::UsernameLookupQuery>,
+) -> Result<Json<crate::api::dto::UsernameLookupResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let lookup = client
+        .contacts()
+        .find_by_username(&username, q.username_key.as_deref())
+        .await
+        .map_err(|e| ApiError::Internal(format!("find_by_username failed: {e}")))?;
+    let resp = match lookup {
+        whatsapp_rust::features::UsernameLookup::NotFound => crate::api::dto::UsernameLookupResponse {
+            status: "not_found".into(),
+            jid: None,
+            pn_jid: None,
+            username: None,
+            is_business: false,
+            verified_name: None,
+        },
+        whatsapp_rust::features::UsernameLookup::KeyRequired { username } => {
+            crate::api::dto::UsernameLookupResponse {
+                status: "key_required".into(),
+                jid: None,
+                pn_jid: None,
+                username: username.map(|u| u.to_string()),
+                is_business: false,
+                verified_name: None,
+            }
+        }
+        whatsapp_rust::features::UsernameLookup::Found(user) => {
+            crate::api::dto::UsernameLookupResponse {
+                status: "found".into(),
+                jid: Some(user.jid.to_string()),
+                pn_jid: user.pn_jid.map(|p| p.to_string()),
+                username: user.username.map(|u| u.to_string()),
+                is_business: user.is_business,
+                verified_name: user.verified_name.and_then(|v| v.name),
+            }
+        }
+        _ => crate::api::dto::UsernameLookupResponse {
+            status: "unknown".into(),
+            jid: None,
+            pn_jid: None,
+            username: None,
+            is_business: false,
+            verified_name: None,
+        },
+    };
+    Ok(Json(resp))
+}
+
+/// List first-party AI bots available to the session.
+#[utoipa::path(
+    get,
+    path = "/user/bots",
+    responses((status = 200, description = "Bot directory", body = crate::api::dto::BotDirectoryResponse)),
+    security(("session_bearer" = []))
+)]
+pub async fn list_bots(
+    auth: SessionAuth,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<crate::api::dto::BotDirectoryResponse>, ApiError> {
+    auth.require_scope(Scope::ContactsRead)?;
+    let client = state.manager.client(&auth.token.session_id).await?;
+    let list = client
+        .bots()
+        .list()
+        .await
+        .map_err(|e| ApiError::Internal(format!("list_bots failed: {e}")))?;
+    let sections: Vec<serde_json::Value> = list
+        .sections
+        .into_iter()
+        .map(|s| {
+            let bots: Vec<serde_json::Value> = s
+                .bots
+                .into_iter()
+                .map(|b| {
+                    serde_json::json!({
+                        "jid": b.jid.to_string(),
+                        "persona_id": b.persona_id,
+                        "card_title": b.card_title,
+                        "count": b.count,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "name": s.name,
+                "section_type": format!("{:?}", s.section_type),
+                "bots": bots,
+            })
+        })
+        .collect();
+    let directory = serde_json::json!({
+        "version": format!("{:?}", list.version),
+        "bhash": list.bhash,
+        "sections": sections,
+    });
+    Ok(Json(crate::api::dto::BotDirectoryResponse { directory }))
+}

@@ -12,7 +12,7 @@ Multi-session WhatsApp API gateway in Rust powered by [`whatsapp-rust`](../../wh
   - Real-time **WebSocket** (`GET /ws`) with typed `AwapiEvent` JSON frames.
   - Optional per-session **HTTP Webhook** with HMAC-SHA256 signature (`X-Awapi-Signature`) and bounded retry queue.
 - **Startup Safety:** Offline history sync filtering (`emit_offline_history: false` by default) and self-echo filtering (`ignore_from_me: true` by default).
-- **OpenAPI / Swagger UI:** Interactive API docs at `/docs` and OpenAPI JSON at `/api-docs/openapi.json`.
+- **OpenAPI / Swagger UI & Admin Dashboard:** Interactive API docs at `/docs`, OpenAPI JSON at `/api-docs/openapi.json`, and an embedded Web Admin Dashboard at `/ui` (backed by `/admin/overview` and `/admin/sessions/{id}/*` lifecycle endpoints).
 
 ## Quick Start (Local)
 
@@ -27,7 +27,7 @@ Requires Rust **1.95+** (uses Edition 2024, matching `whatsapp-rust`).
    ```powershell
    cargo run
    ```
-4. Open Swagger UI at `http://localhost:8080/docs` or check health:
+4. Open the Admin Dashboard at `http://localhost:8080/ui`, Swagger UI at `http://localhost:8080/docs`, or check health:
    ```powershell
    curl http://localhost:8080/health
    ```
