@@ -65,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
         webhook,
         http,
         rate_limiter,
+        idempotency: Arc::new(api::idempotency::IdempotencyCache::default()),
         ws_connections: AtomicUsize::new(0),
         started_at: std::time::Instant::now(),
     });

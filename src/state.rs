@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
+use crate::api::idempotency::IdempotencyCache;
 use crate::config::AppConfig;
 use crate::engine::SessionManager;
 use crate::engine::ratelimit::RateLimiter;
@@ -19,6 +20,7 @@ pub struct AppState {
     pub webhook: Arc<WebhookDispatcher>,
     pub http: reqwest::Client,
     pub rate_limiter: Arc<RateLimiter>,
+    pub idempotency: Arc<IdempotencyCache>,
     pub ws_connections: AtomicUsize,
     pub started_at: Instant,
 }

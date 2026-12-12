@@ -243,6 +243,17 @@ pub async fn upload_and_build_message(
         })
     });
 
+    let thumb = meta
+        .jpeg_thumbnail_b64
+        .as_deref()
+        .map(|s| decode_base64_media(s, 512 * 1024))
+        .transpose()?;
+    let waveform = meta
+        .waveform_b64
+        .as_deref()
+        .map(|s| decode_base64_media(s, 4096))
+        .transpose()?;
+
     let mut msg = wa::Message::default();
     match meta.kind {
         MediaKind::Image => {
@@ -256,6 +267,12 @@ pub async fn upload_and_build_message(
             inner.media_key_timestamp = Some(upload.media_key_timestamp);
             inner.mimetype = Some(mimetype);
             inner.caption = meta.caption.clone();
+            inner.width = meta.width;
+            inner.height = meta.height;
+            inner.jpeg_thumbnail = thumb;
+            if meta.view_once {
+                inner.view_once = Some(true);
+            }
             inner.context_info = context_info.into();
             msg.image_message = Some(inner).into();
         }
@@ -271,6 +288,13 @@ pub async fn upload_and_build_message(
             inner.streaming_sidecar = upload.streaming_sidecar;
             inner.mimetype = Some(mimetype);
             inner.caption = meta.caption.clone();
+            inner.seconds = meta.seconds;
+            inner.width = meta.width;
+            inner.height = meta.height;
+            inner.jpeg_thumbnail = thumb;
+            if meta.view_once {
+                inner.view_once = Some(true);
+            }
             inner.context_info = context_info.into();
             if matches!(meta.kind, MediaKind::Gif) {
                 inner.gif_playback = Some(true);
@@ -293,6 +317,11 @@ pub async fn upload_and_build_message(
             inner.streaming_sidecar = upload.streaming_sidecar;
             inner.mimetype = Some(mimetype);
             inner.ptt = Some(meta.is_voice_note);
+            inner.seconds = meta.seconds;
+            inner.waveform = waveform;
+            if meta.view_once {
+                inner.view_once = Some(true);
+            }
             inner.context_info = context_info.into();
             msg.audio_message = Some(inner).into();
         }
@@ -308,6 +337,7 @@ pub async fn upload_and_build_message(
             inner.mimetype = Some(mimetype);
             inner.file_name = meta.filename.clone();
             inner.caption = meta.caption.clone();
+            inner.jpeg_thumbnail = thumb;
             inner.context_info = context_info.into();
             msg.document_message = Some(inner).into();
         }
@@ -321,9 +351,19 @@ pub async fn upload_and_build_message(
             inner.file_length = Some(upload.file_length);
             inner.media_key_timestamp = Some(upload.media_key_timestamp);
             inner.mimetype = Some(mimetype);
+            inner.width = meta.width;
+            inner.height = meta.height;
             inner.context_info = context_info.into();
             msg.sticker_message = Some(inner).into();
         }
+    }
+
+    if meta.view_once && matches!(meta.kind, MediaKind::Image | MediaKind::Video | MediaKind::Audio) {
+        let mut fp = wa::message::FutureProofMessage::default();
+        fp.message = Some(msg).into();
+        let mut wrapper = wa::Message::default();
+        wrapper.view_once_message_v2 = Some(fp).into();
+        return Ok(wrapper);
     }
 
     Ok(msg)

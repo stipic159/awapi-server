@@ -1,7 +1,32 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use utoipa::ToSchema;
+
+/// Preset resource optimization profile for `whatsapp-rust` caches, prekeys, and `awapi` buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceProfile {
+    /// Minimal RAM/disk footprint for high-density multi-session deployments or constrained hosts.
+    Eco,
+    /// Balanced defaults for typical bot & API gateway workloads (default).
+    #[default]
+    Balanced,
+    /// High-capacity caches and full prekey upload batching for high-throughput accounts.
+    Performance,
+}
+
+impl ResourceProfile {
+    fn from_env_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eco" | "low" | "minimal" => Self::Eco,
+            "performance" | "perf" | "high" => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+}
 
 /// Backend storage strategy for WhatsApp session cryptographic & protocol state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +64,11 @@ pub struct AppConfig {
     pub allow_private_urls: bool,
     pub session_storage: SessionStorageMode,
     pub snapshot_flush_ms: u64,
+    pub resource_profile: ResourceProfile,
+    pub pqxdh_enabled: bool,
+    pub wanted_prekey_count: Option<usize>,
+    pub signal_cache_entries: Option<usize>,
+    pub app_state_max_mb: Option<usize>,
 }
 
 impl AppConfig {
@@ -116,6 +146,28 @@ impl AppConfig {
             .filter(|&v| v > 0)
             .unwrap_or(1000);
 
+        let resource_profile = std::env::var("AWAPI_RESOURCE_PROFILE")
+            .ok()
+            .map(|v| ResourceProfile::from_env_str(&v))
+            .unwrap_or(ResourceProfile::Balanced);
+
+        let pqxdh_enabled = std::env::var("AWAPI_PQXDH_ENABLED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+        let wanted_prekey_count = std::env::var("AWAPI_WANTED_PREKEY_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0);
+
+        let signal_cache_entries = std::env::var("AWAPI_SIGNAL_CACHE_ENTRIES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+
+        let app_state_max_mb = std::env::var("AWAPI_APP_STATE_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+
         Ok(Self {
             addr,
             admin_token,
@@ -129,6 +181,11 @@ impl AppConfig {
             allow_private_urls,
             session_storage,
             snapshot_flush_ms,
+            resource_profile,
+            pqxdh_enabled,
+            wanted_prekey_count,
+            signal_cache_entries,
+            app_state_max_mb,
         })
     }
 

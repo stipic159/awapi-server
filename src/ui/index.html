@@ -648,6 +648,8 @@
       const m = s.memory;
       const tot = Math.max(m.total_ram_bytes, 1);
       const pct = v => ((v / tot) * 100).toFixed(2);
+      const backendTotal = (m.signal_bytes || 0) + (m.appsync_bytes || 0) + (m.protocol_bytes || 0);
+      const waClientExtra = Math.max(0, (m.wa_client_bytes || 0) - backendTotal);
 
       const pairingHtml = (s.qr_code || s.pair_code || s.state === "qr_pending" || s.state === "disconnected") ? `
         <div class="panel">
@@ -674,6 +676,7 @@
             <div class="mem-seg" style="width:${pct(m.protocol_bytes)}%;background:var(--amber)" title="Protocol"></div>
             <div class="mem-seg" style="width:${pct(m.quote_cache_bytes)}%;background:var(--green)" title="Quote Cache"></div>
             <div class="mem-seg" style="width:${pct(m.presence_cache_bytes)}%;background:var(--pink)" title="Presence Cache"></div>
+            <div class="mem-seg" style="width:${pct(waClientExtra)}%;background:#64748b" title="WA Client (caches/TLS/HTTP)"></div>
           </div>
           <div class="legend">
             <span><i class="swatch" style="background:var(--accent)"></i>Signal: ${fmtBytes(m.signal_bytes)}</span>
@@ -681,6 +684,7 @@
             <span><i class="swatch" style="background:var(--amber)"></i>Protocol: ${fmtBytes(m.protocol_bytes)}</span>
             <span><i class="swatch" style="background:var(--green)"></i>Quote Cache: ${fmtBytes(m.quote_cache_bytes)}</span>
             <span><i class="swatch" style="background:var(--pink)"></i>Presence Cache: ${fmtBytes(m.presence_cache_bytes)}</span>
+            <span><i class="swatch" style="background:#64748b"></i>WA Client: ${fmtBytes(m.wa_client_bytes || 0)}</span>
           </div>
           <table>
             <thead><tr><th>Структура в памяти</th><th>Записей</th><th>Категория</th></tr></thead>
@@ -691,6 +695,7 @@
               <tr><td>Sent Messages / Msg Secrets / Pending Inbound</td><td>${m.sent_messages_count} / ${m.msg_secrets_count} / ${m.pending_inbound_count}</td><td>Protocol (${fmtBytes(m.protocol_bytes)})</td></tr>
               <tr><td>Groups / Device Lists / LID Mappings</td><td>${m.group_metadata_count} / ${m.device_lists_count} / ${m.lid_mappings_count}</td><td>Protocol</td></tr>
               <tr><td>Quote Cache / Presence Cache</td><td>${m.quote_cache_count} / ${m.presence_cache_count}</td><td>Runtime Caches</td></tr>
+              <tr><td>WA Client Resource Report (total / non-backend)</td><td>-</td><td>${fmtBytes(m.wa_client_bytes || 0)} / ${fmtBytes(waClientExtra)}</td></tr>
             </tbody>
           </table>
         </div>
@@ -699,7 +704,34 @@
 
     function renderPermissionsTab(s) {
       const cfg = s.record.settings || {};
-      return PERMISSION_GROUPS.map(g => `
+      const res = cfg.resources || {};
+      const profileVal = cfg.resource_profile || "";
+      const pqVal = res.pqxdh_enabled === true ? "true" : (res.pqxdh_enabled === false ? "false" : "");
+      const tuningHtml = `
+        <div class="panel">
+          <h3>Ресурсы и профиль (Resource Tuning)</h3>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <label class="field">
+              <span>Профиль ресурсов (<code>resource_profile</code>)</span>
+              <select onchange="updateResourceProfile('${esc(s.record.id)}', this.value)">
+                <option value="" ${profileVal === "" ? "selected" : ""}>inherit (по умолчанию сервера)</option>
+                <option value="eco" ${profileVal === "eco" ? "selected" : ""}>eco (минимум RAM)</option>
+                <option value="balanced" ${profileVal === "balanced" ? "selected" : ""}>balanced (сбалансированный)</option>
+                <option value="performance" ${profileVal === "performance" ? "selected" : ""}>performance (максимум кэшей)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>PQXDH / Kyber-1024 (<code>resources.pqxdh_enabled</code>)</span>
+              <select onchange="updatePqxdh('${esc(s.record.id)}', this.value)">
+                <option value="" ${pqVal === "" ? "selected" : ""}>inherit (по умолчанию сервера)</option>
+                <option value="true" ${pqVal === "true" ? "selected" : ""}>enabled (включён)</option>
+                <option value="false" ${pqVal === "false" ? "selected" : ""}>disabled (выключен)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      `;
+      return tuningHtml + PERMISSION_GROUPS.map(g => `
         <div class="panel">
           <h3>${esc(g.title)}</h3>
           <div class="perm-grid">
@@ -812,6 +844,35 @@
           body: JSON.stringify({ settings: { [key]: val } })
         });
         showToast(`${key} = ${val}`);
+        await loadOverview();
+      } catch (e) {
+        showToast(`Ошибка: ${e.message}`);
+        await loadOverview();
+      }
+    };
+
+    window.updateResourceProfile = async (id, val) => {
+      try {
+        await api(`/admin/sessions/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ settings: { resource_profile: val || null } })
+        });
+        showToast(`resource_profile = ${val || "inherit"}`);
+        await loadOverview();
+      } catch (e) {
+        showToast(`Ошибка: ${e.message}`);
+        await loadOverview();
+      }
+    };
+
+    window.updatePqxdh = async (id, val) => {
+      if (val === "") return;
+      try {
+        await api(`/admin/sessions/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ settings: { resources: { pqxdh_enabled: val === "true" } } })
+        });
+        showToast(`pqxdh_enabled = ${val}`);
         await loadOverview();
       } catch (e) {
         showToast(`Ошибка: ${e.message}`);
