@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -16,6 +18,8 @@ pub struct CreateSessionRequest {
     pub webhook_secret: Option<String>,
     #[serde(default)]
     pub webhook_events: Vec<String>,
+    #[serde(default)]
+    pub webhook_headers: HashMap<String, String>,
     #[serde(default)]
     pub settings: SessionSettings,
     /// Optional scopes for the initial API token created with this session (defaults to `["*"]`).
@@ -68,6 +72,8 @@ pub struct UpdateSessionRequest {
     pub webhook_secret: Option<Option<String>>,
     #[serde(default)]
     pub webhook_events: Option<Vec<String>>,
+    #[serde(default)]
+    pub webhook_headers: Option<HashMap<String, String>>,
     #[serde(default)]
     pub settings: Option<SessionSettingsPatch>,
 }

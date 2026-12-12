@@ -9,8 +9,8 @@ use crate::api::dto::{
     MessageSentResponse, SendCarouselRequest, SendListRequest, SendTemplateButtonDto, SendTemplateRequest,
 };
 use crate::api::common::guards::SessionGuard;
+use crate::api::common::idempotency::run_idempotent;
 use crate::auth::SessionAuth;
-use crate::engine::jid::parse_target_jid;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::Scope;
@@ -77,58 +77,64 @@ fn build_native_flow_button(
 pub async fn send_template(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendTemplateRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
-    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
-    auth.require_jid_access(&chat_str)?;
 
-    let buttons = req
-        .buttons
-        .into_iter()
-        .map(build_native_flow_button)
-        .collect();
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let buttons = req
+            .buttons
+            .into_iter()
+            .map(build_native_flow_button)
+            .collect();
 
-    let mut nf = wa::message::interactive_message::NativeFlowMessage::default();
-    nf.buttons = buttons;
-    nf.message_version = Some(1);
+        let mut nf = wa::message::interactive_message::NativeFlowMessage::default();
+        nf.buttons = buttons;
+        nf.message_version = Some(1);
 
-    let mut interactive = wa::message::InteractiveMessage::default();
-    let mut body = wa::message::interactive_message::Body::default();
-    body.text = Some(req.text);
-    interactive.body = Some(body).into();
-    if let Some(footer_text) = req.footer {
-        let mut footer = wa::message::interactive_message::Footer::default();
-        footer.text = Some(footer_text);
-        interactive.footer = Some(footer).into();
-    }
-    interactive.interactive_message = Some(
-        wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(nf)),
-    );
-    if let Some(reply_id) = req.reply_to_id.as_deref() {
-        let ctx = state
-            .manager
-            .build_quote_context(&auth.token.session_id, &chat_jid, reply_id, None, None)
-            .await?;
-        interactive.context_info = Some(ctx).into();
-    }
+        let mut interactive = wa::message::InteractiveMessage::default();
+        let mut body = wa::message::interactive_message::Body::default();
+        body.text = Some(req.text);
+        interactive.body = Some(body).into();
+        if let Some(footer_text) = req.footer {
+            let mut footer = wa::message::interactive_message::Footer::default();
+            footer.text = Some(footer_text);
+            interactive.footer = Some(footer).into();
+        }
+        interactive.interactive_message = Some(
+            wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(nf)),
+        );
+        if let Some(reply_id) = req.reply_to_id.as_deref() {
+            let ctx = state
+                .manager
+                .build_quote_context(&auth.token.session_id, &chat_jid, reply_id, None, None)
+                .await?;
+            interactive.context_info = Some(ctx).into();
+        }
 
-    let mut msg = wa::Message::default();
-    msg.interactive_message = Some(interactive).into();
+        let mut msg = wa::Message::default();
+        msg.interactive_message = Some(interactive).into();
 
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_template failed: {e}")))?;
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_template failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 
 
@@ -168,83 +174,91 @@ pub async fn send_template(
 pub async fn send_carousel(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendCarouselRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
-    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
-    auth.require_jid_access(&chat_str)?;
 
-    let cards: Vec<wa::message::InteractiveMessage> = req
-        .cards
-        .into_iter()
-        .map(|card| {
-            let mut card_msg = wa::message::InteractiveMessage::default();
-            let mut header = wa::message::interactive_message::Header::default();
-            header.title = Some(card.title);
-            card_msg.header = Some(header).into();
-            if let Some(body_text) = card.body {
-                let mut body = wa::message::interactive_message::Body::default();
-                body.text = Some(body_text);
-                card_msg.body = Some(body).into();
-            }
-            if let Some(footer_text) = card.footer {
-                let mut footer = wa::message::interactive_message::Footer::default();
-                footer.text = Some(footer_text);
-                card_msg.footer = Some(footer).into();
-            }
-            let mut nf = wa::message::interactive_message::NativeFlowMessage::default();
-            nf.buttons = card
-                .buttons
-                .into_iter()
-                .map(build_native_flow_button)
-                .collect();
-            nf.message_version = Some(1);
-            card_msg.interactive_message = Some(
-                wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(Box::new(
-                    nf,
-                )),
-            );
-            card_msg
-        })
-        .collect();
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let cards: Vec<wa::message::InteractiveMessage> = req
+            .cards
+            .into_iter()
+            .map(|card| {
+                let mut card_msg = wa::message::InteractiveMessage::default();
+                let mut header = wa::message::interactive_message::Header::default();
+                header.title = Some(card.title);
+                card_msg.header = Some(header).into();
+                if let Some(body_text) = card.body {
+                    let mut body = wa::message::interactive_message::Body::default();
+                    body.text = Some(body_text);
+                    card_msg.body = Some(body).into();
+                }
+                if let Some(footer_text) = card.footer {
+                    let mut footer = wa::message::interactive_message::Footer::default();
+                    footer.text = Some(footer_text);
+                    card_msg.footer = Some(footer).into();
+                }
+                let mut nf = wa::message::interactive_message::NativeFlowMessage::default();
+                nf.buttons = card
+                    .buttons
+                    .into_iter()
+                    .map(build_native_flow_button)
+                    .collect();
+                nf.message_version = Some(1);
+                card_msg.interactive_message = Some(
+                    wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(
+                        Box::new(nf),
+                    ),
+                );
+                card_msg
+            })
+            .collect();
 
-    let mut carousel = wa::message::interactive_message::CarouselMessage::default();
-    carousel.cards = cards;
-    carousel.message_version = Some(1);
+        let mut carousel = wa::message::interactive_message::CarouselMessage::default();
+        carousel.cards = cards;
+        carousel.message_version = Some(1);
 
-    let mut interactive = wa::message::InteractiveMessage::default();
-    if let Some(body_text) = req.text {
-        let mut body = wa::message::interactive_message::Body::default();
-        body.text = Some(body_text);
-        interactive.body = Some(body).into();
-    }
-    interactive.interactive_message = Some(
-        wa::message::interactive_message::InteractiveMessage::CarouselMessage(Box::new(carousel)),
-    );
-    if let Some(reply_id) = req.reply_to_id.as_deref() {
-        let ctx = state
-            .manager
-            .build_quote_context(&auth.token.session_id, &chat_jid, reply_id, None, None)
-            .await?;
-        interactive.context_info = Some(ctx).into();
-    }
+        let mut interactive = wa::message::InteractiveMessage::default();
+        if let Some(body_text) = req.text {
+            let mut body = wa::message::interactive_message::Body::default();
+            body.text = Some(body_text);
+            interactive.body = Some(body).into();
+        }
+        interactive.interactive_message = Some(
+            wa::message::interactive_message::InteractiveMessage::CarouselMessage(Box::new(
+                carousel,
+            )),
+        );
+        if let Some(reply_id) = req.reply_to_id.as_deref() {
+            let ctx = state
+                .manager
+                .build_quote_context(&auth.token.session_id, &chat_jid, reply_id, None, None)
+                .await?;
+            interactive.context_info = Some(ctx).into();
+        }
 
-    let mut msg = wa::Message::default();
-    msg.interactive_message = Some(interactive).into();
+        let mut msg = wa::Message::default();
+        msg.interactive_message = Some(interactive).into();
 
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_carousel failed: {e}")))?;
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_carousel failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 
 /// Send an interactive single-select list message.
@@ -285,56 +299,62 @@ pub async fn send_carousel(
 pub async fn send_list(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendListRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
-    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
-    auth.require_jid_access(&chat_str)?;
 
-    let sections = req
-        .sections
-        .into_iter()
-        .map(|s| {
-            let mut sec = wa::message::list_message::Section::default();
-            sec.title = Some(s.title);
-            sec.rows = s
-                .rows
-                .into_iter()
-                .map(|r| {
-                    let mut row = wa::message::list_message::Row::default();
-                    row.row_id = Some(r.id);
-                    row.title = Some(r.title);
-                    row.description = r.description;
-                    row
-                })
-                .collect();
-            sec
-        })
-        .collect();
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let sections = req
+            .sections
+            .into_iter()
+            .map(|s| {
+                let mut sec = wa::message::list_message::Section::default();
+                sec.title = Some(s.title);
+                sec.rows = s
+                    .rows
+                    .into_iter()
+                    .map(|r| {
+                        let mut row = wa::message::list_message::Row::default();
+                        row.row_id = Some(r.id);
+                        row.title = Some(r.title);
+                        row.description = r.description;
+                        row
+                    })
+                    .collect();
+                sec
+            })
+            .collect();
 
-    let mut list = wa::message::ListMessage::default();
-    list.title = req.title;
-    list.description = Some(req.body);
-    list.footer_text = req.footer;
-    list.button_text = Some(req.button_text);
-    list.list_type = Some(wa::message::list_message::ListType::SINGLE_SELECT);
-    list.sections = sections;
+        let mut list = wa::message::ListMessage::default();
+        list.title = req.title;
+        list.description = Some(req.body);
+        list.footer_text = req.footer;
+        list.button_text = Some(req.button_text);
+        list.list_type = Some(wa::message::list_message::ListType::SINGLE_SELECT);
+        list.sections = sections;
 
-    let mut msg = wa::Message::default();
-    msg.list_message = Some(list).into();
+        let mut msg = wa::Message::default();
+        msg.list_message = Some(list).into();
 
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_list failed: {e}")))?;
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_list failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 

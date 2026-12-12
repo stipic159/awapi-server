@@ -17,6 +17,7 @@ use crate::api::dto::{
     SendQuizRequest,
 };
 use crate::api::common::guards::SessionGuard;
+use crate::api::common::idempotency::run_idempotent;
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
 use crate::error::ApiError;
@@ -65,26 +66,32 @@ fn decode_hex_secret(hex_str: &str) -> Result<Vec<u8>, ApiError> {
 pub async fn send_poll(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendPollRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
-    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
-    auth.require_jid_access(&chat_str)?;
 
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let created = client
-        .polls()
-        .create(chat_jid, &req.question, &req.options, req.selectable_count)
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_poll failed: {e}")))?;
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let created = client
+            .polls()
+            .create(chat_jid, &req.question, &req.options, req.selectable_count)
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_poll failed: {e}")))?;
 
-    Ok(Json(
-        MessageSentResponse::new(created.send_result().message_id.to_string(), chat_str)
-            .with_secret(hex::encode(created.secret().as_bytes())),
-    ))
+        Ok(
+            MessageSentResponse::new(created.send_result().message_id.to_string(), chat_str)
+                .with_secret(hex::encode(created.secret().as_bytes())),
+        )
+    })
+    .await
 }
 
 /// Submit a vote on an existing poll message.
@@ -229,26 +236,32 @@ pub async fn decrypt_poll_vote(
 pub async fn send_quiz(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendQuizRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
-    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
-    auth.require_jid_access(&chat_str)?;
 
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let created = client
-        .polls()
-        .create_quiz(chat_jid, &req.question, &req.options, req.correct_option)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("send_quiz failed: {e}")))?;
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let created = client
+            .polls()
+            .create_quiz(chat_jid, &req.question, &req.options, req.correct_option)
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("send_quiz failed: {e}")))?;
 
-    Ok(Json(
-        MessageSentResponse::new(created.send_result().message_id.to_string(), chat_str)
-            .with_secret(hex::encode(created.secret().as_bytes())),
-    ))
+        Ok(
+            MessageSentResponse::new(created.send_result().message_id.to_string(), chat_str)
+                .with_secret(hex::encode(created.secret().as_bytes())),
+        )
+    })
+    .await
 }
 
 /// Create and send a calendar event message.
@@ -283,49 +296,55 @@ pub async fn send_quiz(
 pub async fn send_event(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendEventRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
-    let chat_jid = parse_target_jid(&req.to)?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
-    auth.require_jid_access(&chat_str)?;
 
-    let has_location = req.location_name.is_some()
-        || req.location_latitude.is_some()
-        || req.location_longitude.is_some()
-        || req.location_address.is_some();
-    let location = has_location.then(|| {
-        let mut loc = wa::message::LocationMessage::default();
-        loc.name = req.location_name;
-        loc.degrees_latitude = req.location_latitude;
-        loc.degrees_longitude = req.location_longitude;
-        loc.address = req.location_address;
-        loc
-    });
-    let params = EventCreationParams::builder()
-        .name(req.name)
-        .maybe_description(req.description)
-        .start_time(req.start_time)
-        .maybe_end_time(req.end_time)
-        .maybe_join_link(req.join_link)
-        .maybe_location(location)
-        .is_scheduled_call(req.is_scheduled_call)
-        .extra_guests_allowed(req.extra_guests_allowed)
-        .build();
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let has_location = req.location_name.is_some()
+            || req.location_latitude.is_some()
+            || req.location_longitude.is_some()
+            || req.location_address.is_some();
+        let location = has_location.then(|| {
+            let mut loc = wa::message::LocationMessage::default();
+            loc.name = req.location_name;
+            loc.degrees_latitude = req.location_latitude;
+            loc.degrees_longitude = req.location_longitude;
+            loc.address = req.location_address;
+            loc
+        });
+        let params = EventCreationParams::builder()
+            .name(req.name)
+            .maybe_description(req.description)
+            .start_time(req.start_time)
+            .maybe_end_time(req.end_time)
+            .maybe_join_link(req.join_link)
+            .maybe_location(location)
+            .is_scheduled_call(req.is_scheduled_call)
+            .extra_guests_allowed(req.extra_guests_allowed)
+            .build();
 
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let res = client
-        .events()
-        .create(chat_jid, params)
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_event failed: {e}")))?;
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let res = client
+            .events()
+            .create(chat_jid, params)
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_event failed: {e}")))?;
 
-    Ok(Json(
-        MessageSentResponse::new(res.send_result().message_id.to_string(), chat_str)
-            .with_secret(hex::encode(res.secret().as_bytes())),
-    ))
+        Ok(
+            MessageSentResponse::new(res.send_result().message_id.to_string(), chat_str)
+                .with_secret(hex::encode(res.secret().as_bytes())),
+        )
+    })
+    .await
 }
 
 /// Respond (RSVP) to an existing calendar event message.

@@ -13,6 +13,8 @@ impl SessionStore for SqliteControlStore {
         let now = Utc::now();
         let webhook_events_json = serde_json::to_string(&input.webhook_events)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let webhook_headers_json = serde_json::to_string(&input.webhook_headers)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         let settings_json = serde_json::to_string(&input.settings)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
 
@@ -24,7 +26,7 @@ impl SessionStore for SqliteControlStore {
             webhook_url: input.webhook_url.clone(),
             webhook_secret: input.webhook_secret.clone(),
             webhook_events: input.webhook_events,
-            webhook_headers: std::collections::HashMap::new(),
+            webhook_headers: input.webhook_headers,
             settings: input.settings.clone(),
             s3_config: None,
             created_at: now,
@@ -37,10 +39,10 @@ impl SessionStore for SqliteControlStore {
                 r#"
                 INSERT INTO sessions (
                     id, name, phone_jid, proxy_url, webhook_url, webhook_secret,
-                    webhook_events_json, emit_offline_history, ignore_from_me, auto_connect,
+                    webhook_events_json, webhook_headers_json, emit_offline_history, ignore_from_me, auto_connect,
                     settings_json, s3_config_json, created_at, updated_at
                 )
-                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)
+                VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13)
                 "#,
             )
             .bind::<Text, _>(&input.id)
@@ -49,6 +51,7 @@ impl SessionStore for SqliteControlStore {
             .bind::<Nullable<Text>, _>(&input.webhook_url)
             .bind::<Nullable<Text>, _>(&input.webhook_secret)
             .bind::<Text, _>(&webhook_events_json)
+            .bind::<Text, _>(&webhook_headers_json)
             .bind::<BigInt, _>(input.settings.emit_offline_history as i64)
             .bind::<BigInt, _>(input.settings.ignore_from_me as i64)
             .bind::<BigInt, _>(input.settings.auto_connect as i64)

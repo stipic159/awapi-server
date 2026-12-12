@@ -69,7 +69,7 @@ pub async fn send_media(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("multipart/form-data"));
 
-    let (mut meta, bytes) = if is_multipart {
+    let (meta, bytes) = if is_multipart {
         parse_multipart_media(req, state.config.max_media_bytes).await?
     } else {
         let body = axum::body::to_bytes(req.into_body(), state.config.max_media_bytes + 1024 * 1024)
@@ -78,6 +78,7 @@ pub async fn send_media(
         let payload: SendMediaJsonRequest = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("invalid json payload: {e}")))?;
 
+        let mut meta = payload.meta;
         let bytes = if let Some(ref b64) = payload.base64 {
             decode_base64_media(b64, state.config.max_media_bytes)?
         } else if let Some(ref url) = payload.url {
@@ -88,28 +89,24 @@ pub async fn send_media(
                 state.config.allow_private_urls,
             )
             .await?;
-            let mut meta = payload.meta;
             if meta.mimetype.is_none() {
                 meta.mimetype = detected_ct;
             }
-            return finish_send_media(&auth, &state, meta, data).await;
+            data
         } else {
             return Err(ApiError::BadRequest(
                 "either 'base64' or 'url' must be provided in JSON body".into(),
             ));
         };
 
-        (payload.meta, bytes)
+        (meta, bytes)
     };
 
-    if meta.mimetype.is_none() {
-        meta.mimetype = None;
-    }
     let result = finish_send_media(&auth, &state, meta, bytes).await?;
     if let Some(ref key) = idempotency_key {
         state
             .idempotency
-            .insert(&auth.token.session_id, key, result.0.clone())
+            .insert_typed(&auth.token.session_id, key, &result.0)
             .await;
     }
     Ok(result)

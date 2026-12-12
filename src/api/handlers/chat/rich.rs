@@ -11,6 +11,7 @@ use crate::api::dto::{
     SendLiveLocationRequest, SendLocationRequest,
 };
 use crate::api::common::guards::SessionGuard;
+use crate::api::common::idempotency::run_idempotent;
 use crate::auth::SessionAuth;
 use crate::engine::media::decode_base64_media;
 use crate::error::ApiError;
@@ -48,30 +49,38 @@ use crate::store::Scope;
 pub async fn send_location(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendLocationRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
-    let (client, chat_jid) = SessionGuard::new(&auth, &state)
-        .prepare_message(Scope::MessagesSend, &req.to)
+    let guard = SessionGuard::new(&auth, &state);
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
         .await?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
 
-    let mut loc = wa::message::LocationMessage::default();
-    loc.degrees_latitude = Some(req.latitude);
-    loc.degrees_longitude = Some(req.longitude);
-    loc.name = req.name;
-    loc.address = req.address;
-    let mut msg = wa::Message::default();
-    msg.location_message = Some(loc).into();
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let client = guard.client().await?;
+        let mut loc = wa::message::LocationMessage::default();
+        loc.degrees_latitude = Some(req.latitude);
+        loc.degrees_longitude = Some(req.longitude);
+        loc.name = req.name;
+        loc.address = req.address;
+        let mut msg = wa::Message::default();
+        msg.location_message = Some(loc).into();
 
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_location failed: {e}")))?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_location failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 
 
@@ -106,42 +115,49 @@ pub async fn send_location(
 pub async fn send_live_location(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendLiveLocationRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
     let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
 
-    let thumb = match req.jpeg_thumbnail_base64.as_deref() {
-        Some(b64) => Some(decode_base64_media(b64, state.config.max_media_bytes)?),
-        None => None,
-    };
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let thumb = match req.jpeg_thumbnail_base64.as_deref() {
+            Some(b64) => Some(decode_base64_media(b64, state.config.max_media_bytes)?),
+            None => None,
+        };
 
-    let mut live = wa::message::LiveLocationMessage::default();
-    live.degrees_latitude = Some(req.latitude);
-    live.degrees_longitude = Some(req.longitude);
-    live.accuracy_in_meters = req.accuracy_in_meters;
-    live.speed_in_mps = req.speed_in_mps;
-    live.degrees_clockwise_from_magnetic_north = req.degrees_clockwise;
-    live.caption = req.caption;
-    live.sequence_number = req.sequence_number;
-    live.jpeg_thumbnail = thumb;
+        let mut live = wa::message::LiveLocationMessage::default();
+        live.degrees_latitude = Some(req.latitude);
+        live.degrees_longitude = Some(req.longitude);
+        live.accuracy_in_meters = req.accuracy_in_meters;
+        live.speed_in_mps = req.speed_in_mps;
+        live.degrees_clockwise_from_magnetic_north = req.degrees_clockwise;
+        live.caption = req.caption;
+        live.sequence_number = req.sequence_number;
+        live.jpeg_thumbnail = thumb;
 
-    let mut msg = wa::Message::default();
-    msg.live_location_message = Some(live).into();
+        let mut msg = wa::Message::default();
+        msg.live_location_message = Some(live).into();
 
-    let client = guard.client().await?;
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_live_location failed: {e}")))?;
+        let client = guard.client().await?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_live_location failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 
 /// Send a vCard contact card message.
@@ -172,28 +188,36 @@ pub async fn send_live_location(
 pub async fn send_contact(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendContactRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
-    let (client, chat_jid) = SessionGuard::new(&auth, &state)
-        .prepare_message(Scope::MessagesSend, &req.to)
+    let guard = SessionGuard::new(&auth, &state);
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
         .await?;
+    let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
 
-    let mut contact = wa::message::ContactMessage::default();
-    contact.display_name = Some(req.display_name);
-    contact.vcard = Some(req.vcard);
-    let mut msg = wa::Message::default();
-    msg.contact_message = Some(contact).into();
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let client = guard.client().await?;
+        let mut contact = wa::message::ContactMessage::default();
+        contact.display_name = Some(req.display_name);
+        contact.vcard = Some(req.vcard);
+        let mut msg = wa::Message::default();
+        msg.contact_message = Some(contact).into();
 
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_contact failed: {e}")))?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_contact failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 
 
@@ -227,39 +251,46 @@ pub async fn send_contact(
 pub async fn send_link_preview(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendLinkPreviewRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
     let chat_jid = guard.target_jid(&req.to)?;
     let chat_str = chat_jid.to_string();
 
-    let thumb = match req.jpeg_thumbnail_base64.as_deref() {
-        Some(b64) => Some(decode_base64_media(b64, state.config.max_media_bytes)?),
-        None => None,
-    };
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let thumb = match req.jpeg_thumbnail_base64.as_deref() {
+            Some(b64) => Some(decode_base64_media(b64, state.config.max_media_bytes)?),
+            None => None,
+        };
 
-    let mut ext = wa::message::ExtendedTextMessage::default();
-    ext.text = Some(req.text);
-    ext.matched_text = req.matched_text;
-    ext.title = req.title;
-    ext.description = req.description;
-    ext.jpeg_thumbnail = thumb;
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some(req.text);
+        ext.matched_text = req.matched_text;
+        ext.title = req.title;
+        ext.description = req.description;
+        ext.jpeg_thumbnail = thumb;
 
-    let mut msg = wa::Message::default();
-    msg.extended_text_message = Some(ext).into();
+        let mut msg = wa::Message::default();
+        msg.extended_text_message = Some(ext).into();
 
-    let client = guard.client().await?;
-    let res = client
-        .send(SendRequest::new(&chat_jid, msg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_link_preview failed: {e}")))?;
+        let client = guard.client().await?;
+        let res = client
+            .send(SendRequest::new(&chat_jid, msg))
+            .await
+            .map_err(|e| ApiError::Internal(format!("send_link_preview failed: {e}")))?;
 
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        chat_str,
-    )))
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            chat_str,
+        ))
+    })
+    .await
 }
 
 

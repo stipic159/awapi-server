@@ -104,3 +104,57 @@ pub struct AccountTimelockResponse {
 pub struct LinkPreviewsSettingRequest {
     pub disabled: bool,
 }
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct KeepChatsArchivedRequest {
+    pub keep: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AppStateCollectionDto {
+    CriticalBlock,
+    CriticalUnblockLow,
+    Regular,
+    RegularHigh,
+    RegularLow,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AppStateResyncModeDto {
+    #[default]
+    Incremental,
+    Snapshot,
+}
+
+fn default_resync_collections() -> Vec<AppStateCollectionDto> {
+    vec![AppStateCollectionDto::Regular]
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct ResyncAppStateRequest {
+    #[serde(default = "default_resync_collections")]
+    pub collections: Vec<AppStateCollectionDto>,
+    #[serde(default)]
+    pub mode: AppStateResyncModeDto,
+}
+
+impl Default for ResyncAppStateRequest {
+    fn default() -> Self {
+        Self {
+            collections: default_resync_collections(),
+            mode: AppStateResyncModeDto::Incremental,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ResyncAppStateResponse {
+    pub ok: bool,
+    pub synced: Vec<AppStateCollectionDto>,
+    pub fatal: Vec<AppStateCollectionDto>,
+    pub retryable: Vec<AppStateCollectionDto>,
+    pub skipped: Vec<AppStateCollectionDto>,
+}

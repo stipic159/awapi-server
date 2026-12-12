@@ -13,6 +13,7 @@ use crate::api::dto::{
     SendTextRequest,
 };
 use crate::api::common::guards::SessionGuard;
+use crate::api::common::idempotency::run_idempotent;
 use crate::auth::SessionAuth;
 use crate::engine::jid::parse_target_jid;
 use crate::engine::media::{decode_base64_media, fetch_url_media, upload_and_build_message};
@@ -318,10 +319,13 @@ pub async fn delete(
 pub async fn forward_message(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ForwardMessageRequest>,
 ) -> Result<Json<MessageSentResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MessagesSend).await?;
+    guard
+        .check_scoped(Scope::MessagesSend, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
     let from_jid = parse_target_jid(&req.from_chat_jid)?;
     let to_jid = parse_target_jid(&req.to_chat_jid)?;
@@ -329,31 +333,35 @@ pub async fn forward_message(
     auth.require_jid_access(&from_jid.to_string())?;
     auth.require_jid_access(&to_str)?;
 
-    let orig = state
-        .manager
-        .get_cached_quote_message(
-            &auth.token.session_id,
-            Some(&from_jid.to_string()),
-            &req.message_id,
-        )
-        .await?;
-    let orig = orig.ok_or_else(|| {
-        ApiError::NotFound(format!(
-            "message '{}' not found in quote/message cache (enable store_message_history for persistent forward)",
-            req.message_id
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let orig = state
+            .manager
+            .get_cached_quote_message(
+                &auth.token.session_id,
+                Some(&from_jid.to_string()),
+                &req.message_id,
+            )
+            .await?;
+        let orig = orig.ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "message '{}' not found in quote/message cache (enable store_message_history for persistent forward)",
+                req.message_id
+            ))
+        })?;
+
+        let client = state.manager.client(&auth.token.session_id).await?;
+        let res = client
+            .forward_message(to_jid, &orig)
+            .await
+            .map_err(|e| ApiError::Internal(format!("forward_message failed: {e}")))?;
+
+        Ok(MessageSentResponse::new(
+            res.message_id.to_string(),
+            to_str,
         ))
-    })?;
-
-    let client = state.manager.client(&auth.token.session_id).await?;
-    let res = client
-        .forward_message(to_jid, &orig)
-        .await
-        .map_err(|e| ApiError::Internal(format!("forward_message failed: {e}")))?;
-
-    Ok(Json(MessageSentResponse::new(
-        res.message_id.to_string(),
-        to_str,
-    )))
+    })
+    .await
 }
 
 /// Send a grouped media album (images/videos) to a chat or group.
@@ -367,10 +375,13 @@ pub async fn forward_message(
 pub async fn send_album(
     auth: SessionAuth,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendAlbumRequest>,
 ) -> Result<Json<SendAlbumResponse>, ApiError> {
     let guard = SessionGuard::new(&auth, &state);
-    guard.check_message_preflight(Scope::MediaUpload).await?;
+    guard
+        .check_scoped(Scope::MediaUpload, |s| s.allow_send_messages, "allow_send_messages")
+        .await?;
 
     if req.items.is_empty() {
         return Err(ApiError::BadRequest("album items must not be empty".into()));
@@ -396,101 +407,105 @@ pub async fn send_album(
         }
     }
 
-    let client = state.manager.client(&auth.token.session_id).await?;
+    run_idempotent(&state.idempotency, guard.session_id(), &headers, || async {
+        guard.consume_rate_limit().await?;
+        let client = state.manager.client(&auth.token.session_id).await?;
 
-    let mut album = wa::message::AlbumMessage::default();
-    album.expected_image_count = Some(image_count);
-    album.expected_video_count = Some(video_count);
-    if let Some(reply_id) = req.reply_to_id.as_deref() {
-        let ctx = state
-            .manager
-            .build_quote_context(
-                &auth.token.session_id,
-                &chat_jid,
-                reply_id,
-                req.reply_to_participant.as_deref(),
-                req.reply_to_text.as_deref(),
-            )
-            .await?;
-        album.context_info = Some(ctx).into();
-    }
+        let mut album = wa::message::AlbumMessage::default();
+        album.expected_image_count = Some(image_count);
+        album.expected_video_count = Some(video_count);
+        if let Some(reply_id) = req.reply_to_id.as_deref() {
+            let ctx = state
+                .manager
+                .build_quote_context(
+                    &auth.token.session_id,
+                    &chat_jid,
+                    reply_id,
+                    req.reply_to_participant.as_deref(),
+                    req.reply_to_text.as_deref(),
+                )
+                .await?;
+            album.context_info = Some(ctx).into();
+        }
 
-    let mut parent_msg = wa::Message::default();
-    parent_msg.album_message = Some(album).into();
-    let parent_res = client
-        .send_message(chat_jid.clone(), parent_msg)
-        .await
-        .map_err(|e| ApiError::Internal(format!("send_album parent failed: {e}")))?;
-
-    let mut parent_key = wa::MessageKey::default();
-    parent_key.remote_jid = Some(chat_jid.to_string());
-    parent_key.from_me = Some(true);
-    parent_key.id = Some(parent_res.message_id.to_string());
-
-    let mut item_message_ids = Vec::with_capacity(req.items.len());
-    for (idx, item) in req.items.into_iter().enumerate() {
-        let (bytes, detected_ct) = if let Some(ref b64) = item.base64 {
-            (decode_base64_media(b64, state.config.max_media_bytes)?, None)
-        } else if let Some(ref url) = item.url {
-            fetch_url_media(
-                &state.http,
-                url,
-                state.config.max_media_bytes,
-                state.config.allow_private_urls,
-            )
-            .await?
-        } else {
-            return Err(ApiError::BadRequest(
-                "each album item must provide 'base64' or 'url'".into(),
-            ));
-        };
-
-        let caption = if idx == 0 {
-            item.caption.or_else(|| req.caption.clone())
-        } else {
-            item.caption
-        };
-        let meta = SendMediaMeta {
-            to: req.to.clone(),
-            kind: item.kind,
-            mimetype: item.mimetype.or(detected_ct),
-            filename: None,
-            caption,
-            is_voice_note: false,
-            reply_to_id: None,
-            reply_to_participant: None,
-            reply_to_text: None,
-            view_once: false,
-            seconds: item.seconds,
-            width: item.width,
-            height: item.height,
-            waveform_b64: None,
-            jpeg_thumbnail_b64: item.jpeg_thumbnail_b64,
-        };
-
-        let mut child_msg = upload_and_build_message(&client, &meta, bytes, None).await?;
-        let mut assoc = wa::MessageAssociation::default();
-        assoc.association_type = Some(wa::message_association::AssociationType::MEDIA_ALBUM);
-        assoc.parent_message_key = Some(parent_key.clone()).into();
-        assoc.message_index = Some(idx as i32);
-
-        let mut mctx = wa::MessageContextInfo::default();
-        mctx.message_association = Some(assoc).into();
-        child_msg.message_context_info = Some(mctx).into();
-
-        let child_res = client
-            .send_message(chat_jid.clone(), child_msg)
+        let mut parent_msg = wa::Message::default();
+        parent_msg.album_message = Some(album).into();
+        let parent_res = client
+            .send_message(chat_jid.clone(), parent_msg)
             .await
-            .map_err(|e| ApiError::Internal(format!("send_album item {idx} failed: {e}")))?;
-        item_message_ids.push(child_res.message_id.to_string());
-    }
+            .map_err(|e| ApiError::Internal(format!("send_album parent failed: {e}")))?;
 
-    Ok(Json(SendAlbumResponse {
-        album_message_id: parent_res.message_id.to_string(),
-        item_message_ids,
-        chat_jid: chat_jid.to_string(),
-        timestamp: Utc::now(),
-    }))
+        let mut parent_key = wa::MessageKey::default();
+        parent_key.remote_jid = Some(chat_jid.to_string());
+        parent_key.from_me = Some(true);
+        parent_key.id = Some(parent_res.message_id.to_string());
+
+        let mut item_message_ids = Vec::with_capacity(req.items.len());
+        for (idx, item) in req.items.into_iter().enumerate() {
+            let (bytes, detected_ct) = if let Some(ref b64) = item.base64 {
+                (decode_base64_media(b64, state.config.max_media_bytes)?, None)
+            } else if let Some(ref url) = item.url {
+                fetch_url_media(
+                    &state.http,
+                    url,
+                    state.config.max_media_bytes,
+                    state.config.allow_private_urls,
+                )
+                .await?
+            } else {
+                return Err(ApiError::BadRequest(
+                    "each album item must provide 'base64' or 'url'".into(),
+                ));
+            };
+
+            let caption = if idx == 0 {
+                item.caption.or_else(|| req.caption.clone())
+            } else {
+                item.caption
+            };
+            let meta = SendMediaMeta {
+                to: req.to.clone(),
+                kind: item.kind,
+                mimetype: item.mimetype.or(detected_ct),
+                filename: None,
+                caption,
+                is_voice_note: false,
+                reply_to_id: None,
+                reply_to_participant: None,
+                reply_to_text: None,
+                view_once: false,
+                seconds: item.seconds,
+                width: item.width,
+                height: item.height,
+                waveform_b64: None,
+                jpeg_thumbnail_b64: item.jpeg_thumbnail_b64,
+            };
+
+            let mut child_msg = upload_and_build_message(&client, &meta, bytes, None).await?;
+            let mut assoc = wa::MessageAssociation::default();
+            assoc.association_type = Some(wa::message_association::AssociationType::MEDIA_ALBUM);
+            assoc.parent_message_key = Some(parent_key.clone()).into();
+            assoc.message_index = Some(idx as i32);
+
+            let mut mctx = wa::MessageContextInfo::default();
+            mctx.message_association = Some(assoc).into();
+            child_msg.message_context_info = Some(mctx).into();
+
+            let child_res = client
+                .send_message(chat_jid.clone(), child_msg)
+                .await
+                .map_err(|e| ApiError::Internal(format!("send_album item {idx} failed: {e}")))?;
+            item_message_ids.push(child_res.message_id.to_string());
+        }
+
+        Ok(SendAlbumResponse {
+            album_message_id: parent_res.message_id.to_string(),
+            item_message_ids,
+            chat_jid: chat_jid.to_string(),
+            timestamp: Utc::now(),
+        })
+    })
+    .await
 }
 
 /// Generate a new WhatsApp message ID without sending a message.

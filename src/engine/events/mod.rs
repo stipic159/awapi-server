@@ -7,11 +7,18 @@ use whatsapp_rust::client::Client;
 use whatsapp_rust::wacore::types::call::CallAction;
 use whatsapp_rust::wacore::types::events::{BatchOrigin, Event};
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::wacore_binary::JidExt as _;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::api::dto::{
-    AwapiEvent, CallEvent, ChatPresenceEvent, ChatPresenceKind, DisappearingModeChangedEvent,
-    GroupUpdateEvent, NewsletterLiveUpdateEvent, PresenceEvent, ReceiptEvent, ReceiptKind,
+    AppStateSyncFailedEvent, AwapiEvent, CallEvent, CallLogHistoryEvent, CallLogSyncEvent,
+    ChatPresenceEvent, ChatPresenceKind, ChatThemeUpdateEvent, ClientOutdatedEvent,
+    DisappearingModeChangedEvent, FavoriteStickerUpdateEvent, FavoritesUpdateEvent,
+    GroupUpdateEvent, IdentityChangeEvent, NewsletterLiveUpdateEvent, NoteEditUpdateEvent,
+    PresenceEvent, ReachoutTimelockUpdateEvent, ReceiptEvent, ReceiptKind,
+    RemoveRecentStickerUpdateEvent, ScheduledMessagePostedEvent, ScheduledMessageRevealedEvent,
+    StatusPrivacyUpdateEvent, StreamReplacedEvent, TemporaryBanEvent,
+    UnarchiveChatsSettingUpdateEvent, UndecryptableMessageEvent,
 };
 use crate::store::{SessionRecord, SessionSettings};
 
@@ -45,33 +52,46 @@ pub async fn convert_event(
     let mut out = Vec::new();
     let settings = &record.settings;
 
-    match event {
-        Event::Messages(batch) => {
-            if !settings.process_incoming_messages {
-                return out;
-            }
-            if !settings.emit_offline_history
-                && (!offline_sync_completed || matches!(batch.origin, BatchOrigin::OfflineDrain))
-            {
-                return out;
-            }
+    if let Event::Messages(batch) = event {
+        if !settings.process_incoming_messages {
+            return out;
+        }
+        if !settings.emit_offline_history
+            && (!offline_sync_completed || matches!(batch.origin, BatchOrigin::OfflineDrain))
+        {
+            return out;
+        }
 
-            for inbound in batch.iter() {
-                if settings.ignore_from_me && inbound.info.source.is_from_me {
-                    continue;
-                }
-                let chat_jid = inbound.info.source.chat.to_string();
-                if !should_process_chat_jid(settings, &chat_jid, inbound.info.source.is_group) {
-                    continue;
-                }
-                if let Some(ev) =
-                    message_mapper::convert_inbound_message(session_id, client, hmac_secret, inbound)
-                        .await
-                {
-                    out.push(ev);
-                }
+        for inbound in batch.iter() {
+            if settings.ignore_from_me && inbound.info.source.is_from_me {
+                continue;
+            }
+            let chat_jid = inbound.info.source.chat.to_string();
+            if !should_process_chat_jid(settings, &chat_jid, inbound.info.source.is_group) {
+                continue;
+            }
+            if let Some(ev) =
+                message_mapper::convert_inbound_message(session_id, client, hmac_secret, inbound)
+                    .await
+            {
+                out.push(ev);
             }
         }
+        return out;
+    }
+
+    convert_non_message_event(session_id, settings, event)
+}
+
+/// Converts all non-message `whatsapp-rust` events synchronously without requiring a live `Client`.
+pub(crate) fn convert_non_message_event(
+    session_id: &str,
+    settings: &SessionSettings,
+    event: &Event,
+) -> Vec<AwapiEvent> {
+    let mut out = Vec::new();
+
+    match event {
         Event::Receipt(rcpt) => {
             if !settings.process_receipts {
                 return out;
@@ -240,6 +260,247 @@ pub async fn convert_event(
                 newsletter_jid: nl.newsletter_jid.to_string(),
                 messages,
                 timestamp: Utc::now(),
+            }));
+        }
+        Event::ChatThemeUpdate(ct) => {
+            let chat_str = ct.chat.to_string();
+            if !should_process_chat_jid(settings, &chat_str, ct.chat.is_group()) {
+                return out;
+            }
+            let ts = DateTime::<Utc>::from_timestamp(ct.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let theme = ct
+                .theme
+                .as_ref()
+                .and_then(|t| serde_json::to_value(t).ok());
+            out.push(AwapiEvent::ChatThemeUpdate(ChatThemeUpdateEvent {
+                session_id: session_id.to_string(),
+                chat: chat_str,
+                sender: ct.sender.to_string(),
+                message_id: ct.message_id.to_string(),
+                clear_theme: ct.clear_theme,
+                theme,
+                setting_timestamp_ms: ct.setting_timestamp_ms,
+                is_from_me: ct.is_from_me,
+                timestamp: ts,
+            }));
+        }
+        Event::ScheduledMessageRevealed(sr) => {
+            if let Some(ref chat) = sr.chat
+                && !should_process_chat_jid(settings, &chat.to_string(), chat.is_group())
+            {
+                return out;
+            }
+            out.push(AwapiEvent::ScheduledMessageRevealed(
+                ScheduledMessageRevealedEvent {
+                    session_id: session_id.to_string(),
+                    reveal_key_id: sr.reveal_key_id.to_string(),
+                    chat_jid: sr.chat.as_ref().map(|c| c.to_string()),
+                    scheduled_at: sr.scheduled_at,
+                    timestamp: Utc::now(),
+                },
+            ));
+        }
+        Event::ScheduledMessagePosted(sp) => {
+            out.push(AwapiEvent::ScheduledMessagePosted(
+                ScheduledMessagePostedEvent {
+                    session_id: session_id.to_string(),
+                    reveal_key_id: sp.reveal_key_id.to_string(),
+                    status: sp.status.to_string(),
+                    was_posted: sp.was_posted(),
+                    timestamp: Utc::now(),
+                },
+            ));
+        }
+        Event::NoteEditUpdate(ne) => {
+            let ts = DateTime::<Utc>::from_timestamp(ne.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let action = serde_json::to_value(&ne.action).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::NoteEditUpdate(NoteEditUpdateEvent {
+                session_id: session_id.to_string(),
+                id: ne.id.clone(),
+                chat_jid: ne.action.chat_jid.clone(),
+                deleted: ne.action.deleted.unwrap_or(false),
+                action,
+                from_full_sync: ne.from_full_sync,
+                timestamp: ts,
+            }));
+        }
+        Event::FavoritesUpdate(fu) => {
+            let ts = DateTime::<Utc>::from_timestamp(fu.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let action = serde_json::to_value(&fu.action).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::FavoritesUpdate(FavoritesUpdateEvent {
+                session_id: session_id.to_string(),
+                action,
+                from_full_sync: fu.from_full_sync,
+                timestamp: ts,
+            }));
+        }
+        Event::FavoriteStickerUpdate(fs) => {
+            let ts = DateTime::<Utc>::from_timestamp(fs.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let action = serde_json::to_value(&fs.action).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::FavoriteStickerUpdate(
+                FavoriteStickerUpdateEvent {
+                    session_id: session_id.to_string(),
+                    filehash: fs.filehash.clone(),
+                    is_favorite: fs.action.is_favorite.unwrap_or(false),
+                    action,
+                    from_full_sync: fs.from_full_sync,
+                    timestamp: ts,
+                },
+            ));
+        }
+        Event::RemoveRecentStickerUpdate(rs) => {
+            let ts = DateTime::<Utc>::from_timestamp(rs.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let action = serde_json::to_value(&rs.action).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::RemoveRecentStickerUpdate(
+                RemoveRecentStickerUpdateEvent {
+                    session_id: session_id.to_string(),
+                    filehash: rs.filehash.clone(),
+                    action,
+                    from_full_sync: rs.from_full_sync,
+                    timestamp: ts,
+                },
+            ));
+        }
+        Event::CallLogSync(cl) => {
+            if !settings.process_calls {
+                return out;
+            }
+            let ts = DateTime::<Utc>::from_timestamp(cl.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let record = serde_json::to_value(&cl.record).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::CallLogSync(CallLogSyncEvent {
+                session_id: session_id.to_string(),
+                call_creator_jid: cl.call_creator_jid.to_string(),
+                call_id: cl.call_id.clone(),
+                from_me: cl.from_me,
+                record,
+                from_full_sync: cl.from_full_sync,
+                timestamp: ts,
+            }));
+        }
+        Event::CallLogHistory(ch) => {
+            if !settings.process_calls {
+                return out;
+            }
+            let ts = ch
+                .timestamp
+                .and_then(|t| DateTime::<Utc>::from_timestamp(t.as_secs(), 0));
+            let record = serde_json::to_value(&ch.record).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::CallLogHistory(CallLogHistoryEvent {
+                session_id: session_id.to_string(),
+                call_creator_jid: ch.call_creator_jid.as_ref().map(|j| j.to_string()),
+                from_me: ch.from_me,
+                record,
+                sync_type: ch.sync_type,
+                chunk_order: ch.chunk_order,
+                timestamp: ts,
+            }));
+        }
+        Event::UnarchiveChatsSettingUpdate(uc) => {
+            let ts = DateTime::<Utc>::from_timestamp(uc.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            out.push(AwapiEvent::UnarchiveChatsSettingUpdate(
+                UnarchiveChatsSettingUpdateEvent {
+                    session_id: session_id.to_string(),
+                    unarchive_chats: uc.unarchive_chats,
+                    keep_chats_archived: !uc.unarchive_chats,
+                    from_full_sync: uc.from_full_sync,
+                    timestamp: ts,
+                },
+            ));
+        }
+        Event::StatusPrivacyUpdate(sp) => {
+            let ts = DateTime::<Utc>::from_timestamp(sp.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            let action = serde_json::to_value(&sp.action).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::StatusPrivacyUpdate(StatusPrivacyUpdateEvent {
+                session_id: session_id.to_string(),
+                action,
+                from_full_sync: sp.from_full_sync,
+                timestamp: ts,
+            }));
+        }
+        Event::ReachoutTimelockUpdate(rt) => {
+            let state = serde_json::to_value(&rt.state).unwrap_or(serde_json::Value::Null);
+            out.push(AwapiEvent::ReachoutTimelockUpdate(
+                ReachoutTimelockUpdateEvent {
+                    session_id: session_id.to_string(),
+                    state,
+                    from_jid: rt.from.as_ref().map(|j| j.to_string()),
+                    stanza_id: rt.stanza_id.clone(),
+                    offline: rt.offline.clone(),
+                    timestamp: Utc::now(),
+                },
+            ));
+        }
+        Event::IdentityChange(ic) => {
+            out.push(AwapiEvent::IdentityChange(IdentityChangeEvent {
+                session_id: session_id.to_string(),
+                user_jid: ic.user.to_string(),
+                lid_user: ic.lid_user.as_ref().map(|j| j.to_string()),
+                implicit: ic.implicit,
+                has_previous_key: ic.previous_identity_key.is_some(),
+                has_current_key: ic.current_identity_key.is_some(),
+                timestamp: Utc::now(),
+            }));
+        }
+        Event::TemporaryBan(tb) => {
+            out.push(AwapiEvent::TemporaryBan(TemporaryBanEvent {
+                session_id: session_id.to_string(),
+                code: tb.code.to_string(),
+                message: tb.message.clone(),
+                url: tb.url.clone(),
+                expire_secs: tb.expire.as_secs(),
+                timestamp: Utc::now(),
+            }));
+        }
+        Event::StreamReplaced(_) => {
+            out.push(AwapiEvent::StreamReplaced(StreamReplacedEvent {
+                session_id: session_id.to_string(),
+                timestamp: Utc::now(),
+            }));
+        }
+        Event::ClientOutdated(co) => {
+            out.push(AwapiEvent::ClientOutdated(ClientOutdatedEvent {
+                session_id: session_id.to_string(),
+                has_raw: co.raw.is_some(),
+                timestamp: Utc::now(),
+            }));
+        }
+        Event::AppStateSyncFailed(sf) => {
+            out.push(AwapiEvent::AppStateSyncFailed(AppStateSyncFailedEvent {
+                session_id: session_id.to_string(),
+                fatal: sf.fatal.clone(),
+                retryable: sf.retryable.clone(),
+                skipped: sf.skipped.clone(),
+                connected: sf.connected,
+                timestamp: Utc::now(),
+            }));
+        }
+        Event::UndecryptableMessage(um) => {
+            if !settings.process_incoming_messages {
+                return out;
+            }
+            let chat_jid = um.info.source.chat.to_string();
+            if !should_process_chat_jid(settings, &chat_jid, um.info.source.is_group) {
+                return out;
+            }
+            let ts = DateTime::<Utc>::from_timestamp(um.info.timestamp.as_secs(), 0)
+                .unwrap_or_else(Utc::now);
+            out.push(AwapiEvent::UndecryptableMessage(UndecryptableMessageEvent {
+                session_id: session_id.to_string(),
+                chat_jid,
+                sender_jid: um.info.source.sender.to_string(),
+                message_id: um.info.id.to_string(),
+                is_unavailable: um.is_unavailable,
+                unavailable_type: um.unavailable_type.as_str().to_string(),
+                decrypt_fail_mode: um.decrypt_fail_mode.as_str().to_string(),
+                timestamp: ts,
             }));
         }
         _ => {}

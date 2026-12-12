@@ -88,7 +88,7 @@ pub struct SendAlbumRequest {
     pub reply_to_text: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SendAlbumResponse {
     pub album_message_id: String,
     pub item_message_ids: Vec<String>,

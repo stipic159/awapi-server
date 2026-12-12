@@ -81,6 +81,7 @@ pub async fn create_session(
             webhook_url: req.webhook_url,
             webhook_secret: req.webhook_secret,
             webhook_events: req.webhook_events,
+            webhook_headers: req.webhook_headers,
             settings: req.settings,
         })
         .await?;
@@ -203,7 +204,7 @@ pub async fn update_session(
                 webhook_url: req.webhook_url,
                 webhook_secret: req.webhook_secret,
                 webhook_events: req.webhook_events,
-                webhook_headers: None,
+                webhook_headers: req.webhook_headers,
                 settings: req.settings,
                 s3_config: None,
             },

@@ -1,4 +1,4 @@
-mod event_loop;
+pub(crate) mod event_loop;
 mod lifecycle;
 mod snapshot_flusher;
 #[cfg(test)]

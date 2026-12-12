@@ -4,6 +4,8 @@ pub mod polls_events;
 pub mod interactive;
 pub mod state;
 pub mod history;
+pub mod themes;
+pub mod scheduled;
 
 pub use messaging::*;
 pub use rich::*;
@@ -11,6 +13,8 @@ pub use polls_events::*;
 pub use interactive::*;
 pub use state::*;
 pub use history::*;
+pub use themes::*;
+pub use scheduled::*;
 
 pub fn routes() -> axum::Router<std::sync::Arc<crate::state::AppState>> {
     use axum::routing::{get, post, delete};
@@ -48,6 +52,11 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::state::AppState>> {
         .route("/chat/send/live-location", post(send_live_location))
         .route("/chat/send/quiz", post(send_quiz))
         .route("/chat/send/link-preview", post(send_link_preview))
+        .route("/chat/theme/set", post(set_chat_theme))
+        .route("/chat/theme/custom-image", post(set_chat_theme_custom_image))
+        .route("/chat/theme/clear", post(clear_chat_theme))
+        .route("/chat/schedule", post(schedule_message))
+        .route("/chat/unschedule", post(unschedule_message))
         .route("/chat/new-message-id", get(new_message_id))
         .route("/chat/list", get(list_chats))
         .route("/chat/{jid}/messages", get(list_chat_messages))

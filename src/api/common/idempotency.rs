@@ -1,16 +1,22 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
+use axum::Json;
+use axum::http::HeaderMap;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
 
 use crate::api::dto::MessageSentResponse;
+use crate::error::ApiError;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_ENTRIES: usize = 4096;
 
 struct Entry {
     inserted_at: Instant,
-    response: MessageSentResponse,
+    response: serde_json::Value,
 }
 
 /// Bounded in-memory TTL cache for `Idempotency-Key` deduplication.
@@ -43,19 +49,22 @@ impl IdempotencyCache {
         }
     }
 
-    pub async fn get(&self, session_id: &str, key: &str) -> Option<MessageSentResponse> {
+    pub async fn get_typed<T: DeserializeOwned>(&self, session_id: &str, key: &str) -> Option<T> {
         let mut guard = self.inner.lock().await;
         let composite = (session_id.to_string(), key.to_string());
         if let Some(entry) = guard.map.get(&composite) {
             if entry.inserted_at.elapsed() <= self.ttl {
-                return Some(entry.response.clone());
+                return serde_json::from_value(entry.response.clone()).ok();
             }
             guard.map.remove(&composite);
         }
         None
     }
 
-    pub async fn insert(&self, session_id: &str, key: &str, response: MessageSentResponse) {
+    pub async fn insert_typed<T: Serialize>(&self, session_id: &str, key: &str, response: &T) {
+        let Ok(value) = serde_json::to_value(response) else {
+            return;
+        };
         let mut guard = self.inner.lock().await;
         let now = Instant::now();
         while let Some(front) = guard.order.front() {
@@ -76,21 +85,55 @@ impl IdempotencyCache {
             composite.clone(),
             Entry {
                 inserted_at: now,
-                response,
+                response: value,
             },
         );
         guard.order.push_back(composite);
     }
+
+    pub async fn get(&self, session_id: &str, key: &str) -> Option<MessageSentResponse> {
+        self.get_typed(session_id, key).await
+    }
+
+    pub async fn insert(&self, session_id: &str, key: &str, response: MessageSentResponse) {
+        self.insert_typed(session_id, key, &response).await;
+    }
 }
 
 /// Extract the optional `Idempotency-Key` request header, trimmed and non-empty.
-pub fn extract_idempotency_key(headers: &axum::http::HeaderMap) -> Option<String> {
+pub fn extract_idempotency_key(headers: &HeaderMap) -> Option<String> {
     headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Executes `op` once per `(session_id, Idempotency-Key)` within the cache TTL,
+/// returning any previously cached response on duplicate requests.
+pub async fn run_idempotent<T, F, Fut>(
+    cache: &IdempotencyCache,
+    session_id: &str,
+    headers: &HeaderMap,
+    op: F,
+) -> Result<Json<T>, ApiError>
+where
+    T: Serialize + DeserializeOwned,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, ApiError>>,
+{
+    let key = extract_idempotency_key(headers);
+    if let Some(ref k) = key
+        && let Some(cached) = cache.get_typed::<T>(session_id, k).await
+    {
+        return Ok(Json(cached));
+    }
+    let result = op().await?;
+    if let Some(ref k) = key {
+        cache.insert_typed(session_id, k, &result).await;
+    }
+    Ok(Json(result))
 }
 
 #[cfg(test)]
@@ -120,5 +163,27 @@ mod tests {
         cache.insert("s1", "k2", sample_resp("m3")).await;
         assert!(cache.get("s1", "k1").await.is_none());
         assert_eq!(cache.get("s1", "k2").await.unwrap().message_id, "m3");
+    }
+
+    #[tokio::test]
+    async fn caches_arbitrary_typed_responses() {
+        #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct CustomResp {
+            id: String,
+            count: u32,
+        }
+
+        let cache = IdempotencyCache::new(Duration::from_secs(60), 4);
+        let resp = CustomResp {
+            id: "alb_1".into(),
+            count: 3,
+        };
+        cache.insert_typed("s1", "k_custom", &resp).await;
+        assert_eq!(
+            cache.get_typed::<CustomResp>("s1", "k_custom").await,
+            Some(resp)
+        );
+        // Mismatched type returns None instead of failing.
+        assert!(cache.get("s1", "k_custom").await.is_none());
     }
 }

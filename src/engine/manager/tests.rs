@@ -142,6 +142,7 @@ async fn lazy_events_tx_and_unified_backend_unload_on_disconnect() {
             webhook_url: None,
             webhook_secret: None,
             webhook_events: Vec::new(),
+            webhook_headers: Default::default(),
             settings: SessionSettings::default(),
         })
         .await

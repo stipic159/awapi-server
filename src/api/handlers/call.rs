@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use uuid::Uuid;
-use whatsapp_rust::NodeBuilder;
 use whatsapp_rust::voip::CallLinkMedia;
 
 use crate::api::dto::{
@@ -68,22 +66,9 @@ pub async fn reject_call(
         .unwrap_or_else(|| from_jid.clone());
 
     let client = state.manager.client(&auth.token.session_id).await?;
-    let stanza_id = Uuid::new_v4().simple().to_string();
-
-    let reject_node = NodeBuilder::new("reject")
-        .attr("call-id", req.call_id)
-        .attr("call-creator", call_creator.to_string())
-        .attr("count", "0")
-        .build();
-
-    let call_stanza = NodeBuilder::new("call")
-        .attr("to", from_jid.to_string())
-        .attr("id", stanza_id)
-        .children([reject_node])
-        .build();
-
     client
-        .send_node(call_stanza)
+        .voip()
+        .reject_call(&req.call_id, &from_jid, &call_creator)
         .await
         .map_err(|e| ApiError::Internal(format!("reject_call failed: {e}")))?;
 

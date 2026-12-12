@@ -22,6 +22,7 @@ async fn session_and_token_crud_lifecycle() {
             webhook_url: None,
             webhook_secret: None,
             webhook_events: vec!["message".into()],
+            webhook_headers: Default::default(),
             settings: SessionSettings {
                 sync_history: true,
                 allow_send_messages: false,
@@ -98,6 +99,7 @@ async fn read_cache_chats_messages_and_labels_lifecycle() {
             webhook_url: None,
             webhook_secret: None,
             webhook_events: Vec::new(),
+            webhook_headers: Default::default(),
             settings: SessionSettings {
                 store_message_history: true,
                 ..SessionSettings::default()

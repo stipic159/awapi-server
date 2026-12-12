@@ -112,3 +112,24 @@ pub struct MarkStatusReadRequest {
     pub sender_jid: String,
     pub message_ids: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StatusAudienceListDto {
+    pub list_id: Option<String>,
+    pub name: Option<String>,
+    pub emoji: Option<String>,
+    pub is_selected: Option<bool>,
+    pub user_jids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct StatusAudienceResponse {
+    pub observed: bool,
+    pub mode: Option<String>,
+    pub user_jids: Vec<String>,
+    pub custom_lists: Vec<StatusAudienceListDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_to_fb: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_to_ig: Option<bool>,
+}

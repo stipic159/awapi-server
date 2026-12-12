@@ -62,5 +62,6 @@ pub struct CreateSessionInput {
     pub webhook_url: Option<String>,
     pub webhook_secret: Option<String>,
     pub webhook_events: Vec<String>,
+    pub webhook_headers: HashMap<String, String>,
     pub settings: SessionSettings,
 }

@@ -3,10 +3,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use tokio::sync::RwLock;
 use tracing::{error, warn};
-use uuid::Uuid;
 use wacore::types::call::CallAction;
 use wacore::types::events::Event;
-use whatsapp_rust::NodeBuilder;
 use whatsapp_rust::client::Client;
 use whatsapp_rust::protobuf::Message as ProtoMessage;
 
@@ -153,25 +151,10 @@ pub(super) async fn handle_whatsapp_event(
             };
             if record.settings.auto_reject_calls
                 && let Event::IncomingCall(call) = other
-                && let CallAction::Offer {
-                    call_id,
-                    call_creator,
-                    ..
-                } = &call.action
+                && matches!(call.action, CallAction::Offer { .. })
+                && let Err(err) = client.voip().reject(call).await
             {
-                let reject_node = NodeBuilder::new("reject")
-                    .attr("call-id", call_id.clone())
-                    .attr("call-creator", call_creator.to_string())
-                    .attr("count", "0")
-                    .build();
-                let call_stanza = NodeBuilder::new("call")
-                    .attr("to", call.from.to_string())
-                    .attr("id", Uuid::new_v4().simple().to_string())
-                    .children([reject_node])
-                    .build();
-                if let Err(err) = client.send_node(call_stanza).await {
-                    warn!(session_id = %session_id, error = %err, "auto_reject_calls failed");
-                }
+                warn!(session_id = %session_id, error = %err, "auto_reject_calls failed");
             }
             emitted = events::convert_event(
                 session_id,
@@ -204,10 +187,11 @@ pub(super) async fn handle_whatsapp_event(
                 );
             }
 
-            if record.settings.store_message_history
-                && let Some(rc) = read_cache
-            {
-                persist_inbound_read_cache(session_id, rc, other).await;
+            if let Some(rc) = read_cache {
+                persist_label_read_cache(session_id, rc, other).await;
+                if record.settings.store_message_history {
+                    persist_inbound_read_cache(session_id, rc, other).await;
+                }
             }
         }
     }
@@ -306,5 +290,32 @@ async fn persist_inbound_read_cache(
                 unread_delta,
             )
             .await;
+    }
+}
+
+pub(crate) async fn persist_label_read_cache(
+    session_id: &str,
+    rc: &Arc<dyn ReadCacheStore>,
+    event: &Event,
+) {
+    match event {
+        Event::LabelEditUpdate(ev) => {
+            if ev.action.deleted == Some(true) {
+                let _ = rc.delete_cached_label(session_id, &ev.label_id).await;
+            } else {
+                let name = ev.action.name.as_deref().unwrap_or("");
+                let color = ev.action.color.unwrap_or(0);
+                let _ = rc
+                    .upsert_label(session_id, &ev.label_id, name, color)
+                    .await;
+            }
+        }
+        Event::LabelAssociationUpdate(ev) => {
+            let add = ev.action.labeled.unwrap_or(false);
+            let _ = rc
+                .set_chat_label(session_id, &ev.chat_jid.to_string(), &ev.label_id, add)
+                .await;
+        }
+        _ => {}
     }
 }

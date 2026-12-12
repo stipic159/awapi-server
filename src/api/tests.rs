@@ -11,6 +11,11 @@ use crate::store::sqlite::SqliteControlStore;
 use crate::webhook::WebhookDispatcher;
 
 async fn test_app() -> (Router, tempfile::TempDir) {
+    let (app, _state, dir) = test_app_with_state().await;
+    (app, dir)
+}
+
+async fn test_app_with_state() -> (Router, Arc<AppState>, tempfile::TempDir) {
     let dir = tempdir().unwrap();
     let config = AppConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
@@ -60,7 +65,7 @@ async fn test_app() -> (Router, tempfile::TempDir) {
         ws_connections: std::sync::atomic::AtomicUsize::new(0),
         started_at: std::time::Instant::now(),
     });
-    (router(state), dir)
+    (router(state.clone()), state, dir)
 }
 
 #[tokio::test]
@@ -182,6 +187,19 @@ async fn health_and_openapi_routes_work() {
     assert!(paths.contains_key("/labels"));
     assert!(paths.contains_key("/labels/chats/{jid}"));
     assert!(paths.contains_key("/labels/{label_id}/chats"));
+    // v0.5.0 & v0.5.1 paths
+    assert!(paths.contains_key("/chat/send/album"));
+    assert!(paths.contains_key("/media/reupload"));
+    assert!(paths.contains_key("/status/audio"));
+    assert!(paths.contains_key("/status/read"));
+    assert!(paths.contains_key("/status/audience"));
+    assert!(paths.contains_key("/chat/theme/set"));
+    assert!(paths.contains_key("/chat/theme/custom-image"));
+    assert!(paths.contains_key("/chat/theme/clear"));
+    assert!(paths.contains_key("/chat/schedule"));
+    assert!(paths.contains_key("/chat/unschedule"));
+    assert!(paths.contains_key("/session/settings/keep-chats-archived"));
+    assert!(paths.contains_key("/session/app-state/resync"));
 }
 
 #[tokio::test]
@@ -686,4 +704,366 @@ async fn v0_4_1_routes_scope_and_admin_session_control_work() {
         .await
         .unwrap();
     assert_eq!(username_resp.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn v0_5_0_and_v0_5_1_routes_scope_validation_and_webhook_headers_work() {
+    let (app, _dir) = test_app().await;
+
+    // 1. Create session with webhook_headers and verify persistence & PATCH update
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/sessions")
+                .header("Authorization", "Bearer test-admin-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"v051-test","webhook_headers":{"X-Custom":"val1","X-Env":"dev"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created_bytes = to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&created_bytes).unwrap();
+    assert_eq!(created["session"]["webhook_headers"]["X-Custom"], "val1");
+    assert_eq!(created["session"]["webhook_headers"]["X-Env"], "dev");
+
+    let session_id = created["session"]["id"].as_str().unwrap();
+    let full_tok = format!("Bearer {}", created["initial_token"].as_str().unwrap());
+
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/admin/sessions/{session_id}"))
+                .header("Authorization", "Bearer test-admin-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"webhook_headers":{"X-Custom":"val2"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patched_bytes = to_bytes(patch_resp.into_body(), 1024 * 1024).await.unwrap();
+    let patched: serde_json::Value = serde_json::from_slice(&patched_bytes).unwrap();
+    assert_eq!(patched["webhook_headers"]["X-Custom"], "val2");
+    assert!(patched["webhook_headers"].get("X-Env").is_none());
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/sessions")
+                .header("Authorization", "Bearer test-admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_bytes = to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+    let sessions: Vec<serde_json::Value> = serde_json::from_slice(&list_bytes).unwrap();
+    assert_eq!(sessions[0]["webhook_headers"]["X-Custom"], "val2");
+
+    // 2. Unauthenticated 401 checks
+    for (method, uri) in [
+        ("GET", "/status/audience"),
+        ("POST", "/chat/theme/set"),
+        ("POST", "/chat/theme/custom-image"),
+        ("POST", "/chat/theme/clear"),
+        ("POST", "/chat/schedule"),
+        ("POST", "/chat/unschedule"),
+        ("PUT", "/session/settings/keep-chats-archived"),
+        ("POST", "/chat/send/album"),
+        ("POST", "/media/reupload"),
+        ("POST", "/status/audio"),
+        ("POST", "/status/read"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri} should be 401");
+    }
+
+    // 3. Scoped token 403 checks
+    let ro_tok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/admin/sessions/{session_id}/tokens"))
+                .header("Authorization", "Bearer test-admin-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"name":"ro","scopes":["session:read"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_tok_resp.status(), StatusCode::CREATED);
+    let ro_bytes = to_bytes(ro_tok_resp.into_body(), 1024 * 1024).await.unwrap();
+    let ro_json: serde_json::Value = serde_json::from_slice(&ro_bytes).unwrap();
+    let ro_hdr = format!("Bearer {}", ro_json["token"].as_str().unwrap());
+
+    for (method, uri, body) in [
+        ("GET", "/status/audience", ""),
+        ("POST", "/chat/send/album", r#"{"to":"7999@s.whatsapp.net","items":[]}"#),
+        ("POST", "/media/reupload", r#"{"chat_jid":"7999@s.whatsapp.net","message_id":"M1","media_handle":"h"}"#),
+        ("POST", "/status/audio", r#"{"base64":"AQID"}"#),
+        ("POST", "/status/read", r#"{"sender_jid":"7999@s.whatsapp.net","message_ids":["M1"]}"#),
+        ("POST", "/chat/theme/set", r#"{"to":"7999@s.whatsapp.net","color_scheme_id":"Emerald"}"#),
+        ("POST", "/chat/theme/custom-image", r#"{"to":"7999@s.whatsapp.net","base64":"AQID"}"#),
+        ("POST", "/chat/theme/clear", r#"{"to":"7999@s.whatsapp.net"}"#),
+        ("POST", "/chat/schedule", r#"{"to":"7999@s.whatsapp.net","send_at":1800000000,"text":"hi"}"#),
+        ("POST", "/chat/unschedule", r#"{"chat_jid":"7999@s.whatsapp.net","message_id":"M1","reveal_key_id":"rk1"}"#),
+        ("PUT", "/session/settings/keep-chats-archived", r#"{"keep":true}"#),
+        ("POST", "/session/app-state/resync", r#"{"collections":["regular"],"mode":"snapshot"}"#),
+    ] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", &ro_hdr);
+        if !body.is_empty() {
+            req = req.header("Content-Type", "application/json");
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri} should be 403");
+    }
+
+    // 4. Input validation checks (400) before touching disconnected WA socket
+    for (method, uri, body) in [
+        ("POST", "/chat/theme/set", r#"{"to":"123@newsletter","color_scheme_id":"Emerald"}"#),
+        ("POST", "/chat/theme/custom-image", r#"{"to":"7999@s.whatsapp.net"}"#),
+        ("POST", "/chat/schedule", r#"{"to":"7999@s.whatsapp.net","send_at":1800000000}"#),
+        ("POST", "/session/app-state/resync", r#"{"collections":["invalid_col"]}"#),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("Authorization", &full_tok)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method} {uri} should be 400");
+    }
+
+    // 5. Valid scope + valid input on disconnected session reaches client lookup (409 Conflict)
+    for (method, uri, body) in [
+        ("GET", "/status/audience", ""),
+        ("PUT", "/session/settings/keep-chats-archived", r#"{"keep":true}"#),
+        ("POST", "/session/app-state/resync", ""),
+        ("POST", "/session/app-state/resync", r#"{"collections":["regular_high","critical_block"],"mode":"snapshot"}"#),
+        ("POST", "/chat/theme/clear", r#"{"to":"7999@s.whatsapp.net"}"#),
+        ("POST", "/chat/schedule", r#"{"to":"7999@s.whatsapp.net","send_at":1800000000,"text":"later"}"#),
+        ("POST", "/chat/unschedule", r#"{"chat_jid":"7999@s.whatsapp.net","message_id":"M1","reveal_key_id":"rk1"}"#),
+    ] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", &full_tok);
+        if !body.is_empty() {
+            req = req.header("Content-Type", "application/json");
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{method} {uri} should be 409");
+    }
+}
+
+#[tokio::test]
+async fn idempotency_key_router_dedup_and_session_isolation_work() {
+    let (app, state, _dir) = test_app_with_state().await;
+
+    let mut tokens = Vec::new();
+    let mut session_ids = Vec::new();
+    for name in ["idem-1", "idem-2"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/sessions")
+                    .header("Authorization", "Bearer test-admin-secret")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(format!(r#"{{"name":"{name}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        session_ids.push(val["session"]["id"].as_str().unwrap().to_string());
+        tokens.push(format!("Bearer {}", val["initial_token"].as_str().unwrap()));
+    }
+
+    let s1 = &session_ids[0];
+    let tok1 = &tokens[0];
+    let tok2 = &tokens[1];
+
+    // Seed typed idempotency entries for session 1
+    state
+        .idempotency
+        .insert_typed(
+            s1,
+            "key-text",
+            &crate::api::dto::MessageSentResponse::new("MSG_TEXT_1", "7999@s.whatsapp.net"),
+        )
+        .await;
+    state
+        .idempotency
+        .insert_typed(
+            s1,
+            "key-media-url",
+            &crate::api::dto::MessageSentResponse::new("MSG_MEDIA_URL", "7999@s.whatsapp.net"),
+        )
+        .await;
+    state
+        .idempotency
+        .insert_typed(
+            s1,
+            "key-album",
+            &crate::api::dto::SendAlbumResponse {
+                album_message_id: "ALB_1".into(),
+                item_message_ids: vec!["ITM_1".into()],
+                chat_jid: "7999@s.whatsapp.net".into(),
+                timestamp: chrono::Utc::now(),
+            },
+        )
+        .await;
+    state
+        .idempotency
+        .insert_typed(
+            s1,
+            "key-sched",
+            &crate::api::dto::ScheduledMessageResponse {
+                message_id: "SCHED_1".into(),
+                chat_jid: "7999@s.whatsapp.net".into(),
+                scheduled_at: 1_800_000_000,
+                reveal_key_id: "rk_1".into(),
+                reveal_key_b64: "AAAA".into(),
+                acknowledgement: crate::api::dto::ScheduledAcknowledgementDto::Accepted,
+            },
+        )
+        .await;
+
+    // Cache hits return 200 OK with exact cached JSON (even while disconnected)
+    let text_hit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/chat/send/text")
+                .header("Authorization", tok1)
+                .header("Idempotency-Key", "key-text")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"to":"7999@s.whatsapp.net","text":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_hit.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(text_hit.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["message_id"], "MSG_TEXT_1");
+
+    // media/send with url body hits idempotency cache too
+    let media_hit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/media/send")
+                .header("Authorization", tok1)
+                .header("Idempotency-Key", "key-media-url")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"to":"7999@s.whatsapp.net","kind":"image","url":"https://example.com/a.jpg"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_hit.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(media_hit.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["message_id"], "MSG_MEDIA_URL");
+
+    let album_hit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/chat/send/album")
+                .header("Authorization", tok1)
+                .header("Idempotency-Key", "key-album")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"to":"7999@s.whatsapp.net","items":[{"kind":"image","base64":"AQID"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(album_hit.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(album_hit.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["album_message_id"], "ALB_1");
+
+    let sched_hit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/chat/schedule")
+                .header("Authorization", tok1)
+                .header("Idempotency-Key", "key-sched")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"to":"7999@s.whatsapp.net","send_at":1800000000,"text":"hi"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched_hit.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(sched_hit.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["message_id"], "SCHED_1");
+    assert_eq!(body["reveal_key_id"], "rk_1");
+
+    // Session 2 using the exact same Idempotency-Key must NOT hit session 1's cache (gets 409 disconnected)
+    let miss = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/chat/send/text")
+                .header("Authorization", tok2)
+                .header("Idempotency-Key", "key-text")
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"to":"7999@s.whatsapp.net","text":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), StatusCode::CONFLICT);
 }

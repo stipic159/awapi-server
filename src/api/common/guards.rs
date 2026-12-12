@@ -55,20 +55,6 @@ impl<'a> SessionGuard<'a> {
         self.state.manager.client(self.session_id()).await
     }
 
-    /// Standard preflight for chat/messaging handlers:
-    /// checks scope, `allow_send_messages` capability, token rate limit,
-    /// parses & ACL-checks target JID, then acquires the connected client.
-    pub async fn prepare_message(
-        &self,
-        scope: Scope,
-        raw_to: &str,
-    ) -> Result<(Arc<Client>, Jid), ApiError> {
-        self.check_message_preflight(scope).await?;
-        let jid = self.target_jid(raw_to)?;
-        let client = self.client().await?;
-        Ok((client, jid))
-    }
-
     /// Standard preflight for chat/messaging handlers before JID/client steps
     /// (checks scope, `allow_send_messages` capability, and rate limit).
     pub async fn check_message_preflight(&self, scope: Scope) -> Result<(), ApiError> {

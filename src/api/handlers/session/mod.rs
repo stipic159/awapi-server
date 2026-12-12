@@ -24,5 +24,6 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::state::AppState>> {
         .route("/session/capping", get(get_capping))
         .route("/session/timelock", get(get_timelock))
         .route( "/session/settings/link-previews", put(set_link_previews_disabled), )
+        .route( "/session/settings/keep-chats-archived", put(set_keep_chats_archived), )
         .route("/session/app-state/resync", post(resync_app_state))
 }
